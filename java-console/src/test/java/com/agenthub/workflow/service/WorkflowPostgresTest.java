@@ -32,6 +32,21 @@ class WorkflowPostgresTest {
             Map<String, Object> definition = Map.of("nodes", List.of(Map.of("id", "entry", "type", "entry"),
                     Map.of("id", "out", "type", "output", "inputRefs", List.of(Map.of("fromNodeId", "entry", "outputKey", "message")))));
             Long workflow = jdbc.queryForObject("INSERT INTO workspace_resource(tenant_id,resource_type,resource_key,name,config) VALUES (7,'workflow','test','test',?::jsonb) RETURNING id", Long.class, mapper.writeValueAsString(definition));
+            try (var workers = java.util.concurrent.Executors.newFixedThreadPool(8)) {
+                var start = new java.util.concurrent.CountDownLatch(1);
+                List<java.util.concurrent.Callable<Long>> requests = new ArrayList<>();
+                for (int i = 0; i < 8; i++) requests.add(() -> {
+                    start.await();
+                    return ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "concurrent-key").get("executionId")).longValue();
+                });
+                List<java.util.concurrent.Future<Long>> futures = requests.stream().map(workers::submit).toList();
+                start.countDown();
+                Set<Long> ids = new HashSet<>();
+                for (var future : futures) ids.add(future.get());
+                assertEquals(1, ids.size());
+                assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workspace_execution WHERE idempotency_key='concurrent-key'", Integer.class));
+                jdbc.update("UPDATE workspace_execution SET status='cancelled' WHERE id=?", ids.iterator().next());
+            }
             long execution = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of("message", "artifact"), "success").get("executionId")).longValue();
             jdbc.update("UPDATE workspace_resource SET config='{}'::jsonb WHERE id=?", workflow);
             service.processQueuedExecutions();

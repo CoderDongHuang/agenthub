@@ -187,12 +187,20 @@ public class WorkflowAutomationService {
             if (!existing.isEmpty()) return normalizeExecution(existing.getFirst());
         }
         definition = snapshots.capture(tenantId, definition, UUID.randomUUID().toString());
-        Long executionId = jdbc.queryForObject(
+        List<Long> inserted = jdbc.queryForList(
                 "INSERT INTO workspace_execution(resource_id,tenant_id,execution_type,status,result,input,current_step," +
-                        "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued',?::jsonb,?::jsonb,0,?,?,?::jsonb) RETURNING id",
+                        "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued',?::jsonb,?::jsonb,0,?,?,?::jsonb) " +
+                        "ON CONFLICT (tenant_id,resource_id,idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING RETURNING id",
                 Long.class, workflowId, tenantId,
                 json(Map.of("workflowId", workflowId, "workflowName", workflow.get("name"), "steps", List.of(), "status", "queued")),
                 json(input), idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey, userId, json(definition));
+        if (inserted.isEmpty()) {
+            return normalizeExecution(jdbc.queryForMap(
+                    "SELECT id,status,result::text AS result,started_at FROM workspace_execution " +
+                            "WHERE tenant_id=? AND resource_id=? AND idempotency_key=?",
+                    tenantId, workflowId, idempotencyKey));
+        }
+        Long executionId = inserted.getFirst();
         persistDependencies(executionId, definition, "");
         jdbc.update("INSERT INTO workflow_execution_event(execution_id,event_type,payload) VALUES (?,'queued',?::jsonb)",
                 executionId, json(Map.of("source", "manual")));
