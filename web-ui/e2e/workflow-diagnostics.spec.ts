@@ -75,6 +75,38 @@ test('the reproducible workflow tutorial is served from the docs page', async ({
   await expect(page.getByText('diagnostics.failure-injection.enabled=true', { exact: false }).first()).toBeVisible()
 })
 
+test('manual retry requires confirmation and sends an explicit side-effect acknowledgment', async ({ page }) => {
+  let body: Record<string, unknown> | undefined
+  await page.route('**/api/workspace/workflow/executions/9/transition', route => {
+    body = route.request().postDataJSON()
+    return route.fulfill({ json: { code: 200, data: { executionId: 9, status: 'queued' } } })
+  })
+  await page.goto('/console/workflows')
+  const retry = page.getByRole('button', { name: '重试执行', exact: true })
+  await expect(retry).toBeDisabled()
+  await page.getByRole('checkbox', { name: '我已核对外部动作并确认重试的副作用' }).check()
+  await retry.click()
+  await expect(page.getByText('执行状态已更新', { exact: true })).toBeVisible()
+  expect(body).toEqual({ action: 'retry', confirmSideEffects: true })
+  await expect(retry).toBeDisabled()
+})
+
+test('approval targets the waiting node and authorization failure remains visible', async ({ page }) => {
+  await page.route('**/api/workspace/workflow/1/executions', route => route.fulfill({ json: { code: 200, data: [{ id: 9, status: 'waiting_for_approval', result: { steps: [] } }] } }))
+  await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: { graph: { nodes, edges: [] }, nodeRuns: [{ nodeId: 'review', status: 'waiting_for_approval', attempt: 1, missingFields: [] }], events: [] } } }))
+  let body: Record<string, unknown> | undefined
+  await page.route('**/api/workspace/workflow/executions/9/transition', route => {
+    body = route.request().postDataJSON()
+    return route.fulfill({ json: { code: 403, message: 'Only the workflow owner may approve' } })
+  })
+  await page.goto('/console/workflows')
+  await expect(page.getByRole('button', { name: '重试执行', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '批准', exact: true }).click()
+  await expect(page.getByText('Only the workflow owner may approve', { exact: true })).toBeVisible()
+  expect(body).toEqual({ action: 'approve', nodeId: 'review', confirmSideEffects: false })
+  await expect(page.getByRole('button', { name: '拒绝', exact: true })).toBeEnabled()
+})
+
 test('historical graph stays read-only and shows dependencies, impact and ordered events', async ({ page }) => {
   await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: {
     graph: { nodes: [

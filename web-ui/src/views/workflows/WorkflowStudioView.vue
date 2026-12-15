@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Check, CircleCheck, Connection, Plus, Promotion, SetUp, VideoPlay } from '@element-plus/icons-vue'
+import { Check, CircleCheck, Close, Connection, Plus, Promotion, Refresh, SetUp, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import api from '../../api'
@@ -41,6 +41,8 @@ const selectedId = ref<NodeId>(1)
 const loading = ref(false)
 const saving = ref(false)
 const running = ref(false)
+const transitioning = ref(false)
+const confirmSideEffects = ref(false)
 const canvasNodes = computed(() => executionId.value ? executionGraph.value?.nodes || [] : nodes.value)
 const selected = computed(() => canvasNodes.value.find(node => node.id === selectedId.value) || canvasNodes.value[0] || defaultNodes[0])
 const lastExecution = computed(() => executions.value[0])
@@ -54,6 +56,7 @@ const latestRuns = computed(() => {
   return latest
 })
 const failedNodes = computed(() => [...latestRuns.value.values()].filter(run => run.status === 'failed'))
+const waitingNodes = computed(() => [...latestRuns.value.values()].filter(run => run.status === 'waiting_for_approval'))
 const nodeStates = computed(() => {
   const states = new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), step.status]))
   latestRuns.value.forEach((run, id) => states.set(id, run.status))
@@ -122,6 +125,7 @@ async function selectWorkflow(id: number) {
 }
 
 async function loadDiagnostics() {
+  confirmSideEffects.value = false
   diagnostics.value = []
   executionGraph.value = undefined
   events.value = []
@@ -162,9 +166,30 @@ async function load() {
 async function loadExecutions() {
   if (!workflow.value) return
   const response = await api.get(`/workspace/workflow/${workflow.value.id}/executions`) as any
+  if (response.code !== 200) throw new Error(response.message || '执行记录读取失败')
   executions.value = response.data || []
   if (!executionId.value && executions.value[0]) executionId.value = executions.value[0].id
   await loadDiagnostics()
+}
+async function refreshExecutions() {
+  try { await loadExecutions() }
+  catch (error: any) { ElMessage.error(error?.message || '执行记录读取失败') }
+}
+async function transitionExecution(action: 'retry' | 'approve' | 'reject', nodeId?: NodeId) {
+  if (!executionId.value || transitioning.value || (action === 'retry' && !confirmSideEffects.value)) return
+  transitioning.value = true
+  try {
+    const response = await api.post('/workspace/workflow/executions/' + executionId.value + '/transition', {
+      action, nodeId, confirmSideEffects: action === 'retry' && confirmSideEffects.value,
+    }) as any
+    if (response.code !== 200) throw new Error(response.message || '操作失败')
+    await loadExecutions()
+    ElMessage.success('执行状态已更新')
+  } catch (error: any) {
+    ElMessage.error(error?.message || '操作失败')
+  } finally {
+    transitioning.value = false
+  }
 }
 async function waitForExecution(executionId: number) {
   const deadline = Date.now() + 90_000
@@ -259,6 +284,18 @@ onMounted(load)
       <el-input v-model="message" aria-label="业务输入" placeholder="业务输入" />
     </section>
 
+    <section v-if="executionId" class="execution-actions" aria-label="执行操作">
+      <button class="console-secondary" :disabled="transitioning" @click="refreshExecutions"><el-icon><Refresh /></el-icon>刷新执行</button>
+      <template v-if="displayedExecution?.status === 'failed'">
+        <label><input v-model="confirmSideEffects" type="checkbox" />我已核对外部动作并确认重试的副作用</label>
+        <button class="console-secondary" :disabled="!confirmSideEffects || transitioning" @click="transitionExecution('retry')"><el-icon><Refresh /></el-icon>重试执行</button>
+      </template>
+      <div v-for="node in displayedExecution?.status === 'waiting_for_approval' ? waitingNodes : []" :key="node.nodeId" class="approval-actions">
+        <span>{{ node.nodeId }}</span>
+        <button class="console-secondary" :disabled="transitioning" @click="transitionExecution('approve', node.nodeId)"><el-icon><Check /></el-icon>批准</button>
+        <button class="console-secondary" :disabled="transitioning" @click="transitionExecution('reject', node.nodeId)"><el-icon><Close /></el-icon>拒绝</button>
+      </div>
+    </section>
     <div class="studio-shell">
       <aside class="node-palette" :inert="Boolean(executionId)">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
@@ -311,6 +348,10 @@ onMounted(load)
 </template>
 
 <style scoped>
+.execution-actions, .approval-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.execution-actions { padding: 12px 0; }
+.execution-actions label { display: flex; align-items: center; gap: 8px; font-size: 12px; }
+.execution-actions button { flex-shrink: 0; }
 .workflow-summary { display: grid; grid-template-columns: 1.4fr repeat(3, .65fr); border: 1px solid var(--console-line); border-radius: 8px; background: white; overflow: hidden; }
 .workflow-summary > div { min-height: 108px; padding: 18px; display: flex; flex-direction: column; border-right: 1px solid var(--console-line); }
 .workflow-summary > div:last-child { border-right: 0; }
