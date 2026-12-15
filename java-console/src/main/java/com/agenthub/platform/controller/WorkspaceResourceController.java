@@ -141,6 +141,24 @@ public class WorkspaceResourceController {
         if (!admin && !owner) return ApiResponse.error(403, "Only the execution initiator, workflow owner or administrator may change this execution");
         String action = text(body.get("action"));
         String priorStatus = text(rows.getFirst().get("status"));
+        if ("reconcile".equals(action)) {
+            if (!admin) return ApiResponse.error(403, "Administrator required for reconciliation");
+            String decision = text(body.get("decision"));
+            if (!"failed".equals(priorStatus) || !Set.of("applied", "not_applied").contains(decision)
+                    || ("applied".equals(decision) && !(body.get("artifact") instanceof Map<?, ?>)))
+                return ApiResponse.error(409, "A failed execution and verified outcome are required");
+            int changed = jdbc.update("""
+                    UPDATE workflow_node_run SET reconciliation=?,reconciled_by=?,reconciled_at=now(),
+                    status=?,artifact=?::jsonb,error_type=NULL WHERE execution_id=? AND node_id=? AND dispatch_id::text=?
+                    AND attempt::text=? AND reconciliation IS NULL AND status IN ('running','failed')
+                    """, decision, userId, "applied".equals(decision) ? "completed" : "failed",
+                    "applied".equals(decision) ? toJson(body.get("artifact")) : null, executionId, text(body.get("nodeId")),
+                    text(body.get("dispatchId")), text(body.get("attempt")));
+            if (changed != 1) return ApiResponse.error(409, "Dispatch not pending");
+            jdbc.update("INSERT INTO workflow_execution_event(execution_id,node_id,event_type,payload) VALUES (?,?,'reconciled',?::jsonb)",
+                    executionId, text(body.get("nodeId")), toJson(Map.of("decision", decision, "actor", userId, "attempt", body.get("attempt"))));
+            return ApiResponse.ok(Map.of("executionId", executionId, "status", priorStatus));
+        }
         if ("approve".equals(action) || "reject".equals(action)) {
             Map<String, Object> result = asMap(parseJson(rows.getFirst().get("result")));
             Object rawSteps = result.get("steps");
@@ -153,6 +171,9 @@ public class WorkspaceResourceController {
         } else if ("retry".equals(action)) {
             if (!"failed".equals(priorStatus) || !Boolean.TRUE.equals(body.get("confirmSideEffects")))
                 return ApiResponse.error(409, "Retry requires a failed execution and confirmSideEffects=true");
+            if (Boolean.TRUE.equals(jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM workflow_node_run WHERE execution_id=? " +
+                    "AND dispatch_id IS NOT NULL AND reconciliation IS NULL AND status<>'completed')", Boolean.class, executionId)))
+                return ApiResponse.error(409, "Reconcile uncertain external actions before retrying");
         } else if (!Set.of("cancel", "fail").contains(action)) {
             return ApiResponse.error(400, "Unsupported transition");
         }

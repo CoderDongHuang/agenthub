@@ -126,6 +126,7 @@ class WorkflowPostgresTest {
             assertEquals("original-model", config.get("model"));
             assertEquals("original prompt", config.get("systemPrompt"));
             assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, frozen));
+            assertEquals(1, jdbc.queryForObject("SELECT count(*) FROM workflow_node_run WHERE execution_id=? AND dispatch_id IS NOT NULL", Integer.class, frozen));
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run n JOIN execution_trace t ON t.trace_id=n.trace_id WHERE n.execution_id=? AND n.node_id='sub/nested-agent' AND n.model='original-model' AND t.status='success'", Integer.class, frozen));
             assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM execution_span s JOIN execution_trace t ON s.trace_id=t.trace_id WHERE t.tenant_id=7 AND (s.input<>'{}'::jsonb OR s.output<>'{}'::jsonb)", Integer.class));
             assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_dependency WHERE execution_id=? AND from_node='entry' AND to_node='out'", Integer.class, execution));
@@ -166,6 +167,14 @@ class WorkflowPostgresTest {
             service.processQueuedExecutions();
             assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, approvalExecution));
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='broken'", Integer.class, approvalExecution));
+            clearInvocations(runtime);
+            jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(childDefinition), workflow);
+            long crash = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "dispatch-crash").get("executionId")).longValue();
+            jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,attempt,status,dispatch_id) VALUES (?,'nested-agent',1,'running',?)", crash, UUID.randomUUID());
+            service.processQueuedExecutions();
+            assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, crash));
+            assertTrue(mapper.writeValueAsString(diagnostics.get(7L, crash)).contains("\"requiresReconciliation\":true"));
+            verifyNoInteractions(runtime);
             jdbc.update("INSERT INTO tool_definition(tenant_id,tool_name,tool_code,description,side_effect) VALUES (7,'read','read','Test read tool','NONE')");
             Map<String, Object> toolDefinition = Map.of("nodes", List.of(Map.of("id", "read", "type", "tool", "toolName", "read", "sideEffect", "NON_IDEMPOTENT"),
                     Map.of("id", "send", "type", "tool", "toolName", "unregistered", "sideEffect", "NONE")), "edges", List.of());

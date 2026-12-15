@@ -19,6 +19,9 @@ public class WorkflowDiagnosticsService {
                        run.status,run.error_type AS "errorType",run.attempt,run.recorded_at AS timestamp,
                        run.trace_id AS "traceId",run.agent_version_id AS "agentVersionId",run.agent_version AS "agentVersion",run.model,
                        run.side_effect AS "sideEffect",
+                       run.dispatch_id AS "dispatchId",run.reconciliation,
+                       (run.dispatch_id IS NOT NULL AND run.reconciliation IS NULL AND run.status<>'completed'
+                        AND execution.status='failed') AS "requiresReconciliation",
                        run.upstream_input_source::text AS "upstreamInputSource"
                 FROM workflow_node_run run JOIN workspace_execution execution ON execution.id=run.execution_id
                 WHERE execution.id=? AND execution.tenant_id=? ORDER BY run.recorded_at,run.node_id,run.attempt

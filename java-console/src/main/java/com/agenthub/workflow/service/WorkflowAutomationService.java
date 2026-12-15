@@ -225,7 +225,10 @@ public class WorkflowAutomationService {
                 FROM candidates WHERE execution.id=candidates.id RETURNING execution.id
                 """, Long.class, workerId);
         for (Long executionId : claimed) {
-            try {
+            try (var heartbeat = java.util.concurrent.Executors.newSingleThreadScheduledExecutor()) {
+                heartbeat.scheduleWithFixedDelay(() -> jdbc.update("UPDATE workspace_execution SET lease_expires_at=now()+interval '10 minutes' " +
+                        "WHERE id=? AND worker_id=? AND status='running' AND lease_expires_at>now()", executionId, workerId),
+                        60, 60, java.util.concurrent.TimeUnit.SECONDS);
                 executeWorkflow(executionId, workerId);
             } catch (Exception exception) {
                 failOrRetry(executionId, workerId, exception);
@@ -235,7 +238,7 @@ public class WorkflowAutomationService {
 
     private void executeWorkflow(Long executionId, String workerId) {
         Map<String, Object> execution = jdbc.queryForMap("""
-                SELECT execution.id,execution.tenant_id,execution.created_by,execution.current_step,
+                SELECT execution.id,execution.tenant_id,execution.created_by,execution.current_step,execution.worker_id,
                        execution.input::text AS input,execution.result::text AS result,execution.attempt_count,
                        resource.id AS workflow_id,resource.name AS workflow_name,
                        COALESCE(execution.definition_snapshot,resource.config)::text AS config
@@ -266,7 +269,7 @@ public class WorkflowAutomationService {
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, nodes.size()))) {
         while (settled.size() < nodes.size()) {
             if (jdbc.update("UPDATE workspace_execution SET lease_expires_at=NOW()+INTERVAL '10 minutes' " +
-                    "WHERE id=? AND worker_id=? AND status='running'", executionId, workerId) == 0) return;
+                    "WHERE id=? AND worker_id=? AND status='running' AND lease_expires_at>now()", executionId, workerId) == 0) return;
             List<Integer> ready = new ArrayList<>();
             for (int i = 0; i < nodes.size(); i++) {
                 String id = text(nodes.get(i).get("id"));
@@ -398,11 +401,25 @@ public class WorkflowAutomationService {
                 yield Map.of("branch", Objects.equals(input.get(field), condition.get("equals")), "result", input);
             }
             case "agent" -> executeAgent(executionId, tenantId, execution, input, node);
-            case "tool" -> executeTool(tenantId, input, node);
+            case "tool" -> executeTool(tenantId, input, node, reserveDispatch(executionId, execution, node));
             case "subflow" -> executeSubflow(executionId, tenantId, execution, input, node, depth + 1);
             case "approval" -> Map.of("approved", true);
             default -> throw new IllegalArgumentException("Unsupported workflow node type: " + type);
         };
+    }
+
+    private String reserveDispatch(Long executionId, Map<String, Object> execution, Map<String, Object> node) {
+        UUID id = UUID.nameUUIDFromBytes((executionId + ":" + node.get("id")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        if ("NONE".equals(node.get("sideEffect"))) return id.toString();
+        int reserved = jdbc.update("""
+                UPDATE workflow_node_run SET dispatch_id=? WHERE execution_id=? AND node_id=? AND attempt=?
+                AND dispatch_id IS NULL AND status='running' AND EXISTS (
+                  SELECT 1 FROM workspace_execution WHERE id=? AND worker_id=? AND status='running'
+                    AND lease_expires_at>now() FOR UPDATE)
+                """, id, executionId, text(node.get("id")), intValue(execution.get("attempt_count"), 1),
+                executionId, execution.get("worker_id"));
+        if (reserved != 1) throw new IllegalStateException("Dispatch requires reconciliation or an active lease");
+        return id.toString();
     }
 
     private String executeAgent(Long executionId, long tenantId, Map<String, Object> execution,
@@ -437,6 +454,7 @@ public class WorkflowAutomationService {
                 .putVariables("agent_snapshot", json(snapshot.get("config")))
                 .putVariables("agent_version", text(snapshot.get("version")))
                 .putVariables("trace_id", traceId.toString())
+                .putVariables("dispatch_id", reserveDispatch(executionId, execution, node))
                 .setUserId(text(execution.get("created_by"))).setMessage(message).setChannel("workflow").build();
         Map<String, String> telemetry = new java.util.concurrent.ConcurrentHashMap<>();
         try {
@@ -469,7 +487,7 @@ public class WorkflowAutomationService {
         }
     }
 
-    private Object executeTool(long tenantId, Map<String, Object> input, Map<String, Object> node) {
+    private Object executeTool(long tenantId, Map<String, Object> input, Map<String, Object> node, String dispatchId) {
         String toolName = text(node.get("toolName"));
         if (toolName.isBlank()) toolName = text(node.get("toolCode"));
         if (toolName.isBlank()) toolName = text(node.get("detail"));
@@ -481,6 +499,7 @@ public class WorkflowAutomationService {
         }
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(runtimeUrl + "/internal/tools/execute"))
+                    .header("Idempotency-Key", dispatchId)
                     .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/json")
                     .header("X-Internal-Token", internalToken).header("X-Tenant-Id", String.valueOf(tenantId))
                     .POST(HttpRequest.BodyPublishers.ofString(json(Map.of("toolName", toolName, "arguments", arguments))))
@@ -598,7 +617,7 @@ public class WorkflowAutomationService {
         Map<String, Object> snapshot = asMap(node.get("agentSnapshot"));
         jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,agent_id,status,error_type,attempt,upstream_input_source,agent_version_id,agent_version,model,side_effect) " +
                         "VALUES (?,?,?,?,?,?,?::jsonb,?,?,?,?) ON CONFLICT(execution_id,node_id,attempt) DO UPDATE " +
-                        "SET status=EXCLUDED.status,error_type=EXCLUDED.error_type,recorded_at=NOW()",
+                        "SET status=EXCLUDED.status,error_type=EXCLUDED.error_type,recorded_at=NOW() WHERE workflow_node_run.status<>'completed' AND workflow_node_run.reconciliation IS NULL",
                 executionId, text(node.get("id")), longValue(node.get("agentId")), status, errorType,
                 intValue(execution.get("attempt_count"), 1), json(node.getOrDefault("inputRefs", List.of())),
                 longValue(snapshot.get("id")), snapshot.get("version"), asMap(snapshot.get("config")).get("model"), node.getOrDefault("sideEffect", "NON_IDEMPOTENT"));
@@ -606,8 +625,9 @@ public class WorkflowAutomationService {
 
     private void completeNode(Long executionId, Map<String, Object> node, Map<String, Object> execution, Object output) {
         int updated = jdbc.update("UPDATE workflow_node_run SET status='completed',error_type=NULL,artifact=?::jsonb,recorded_at=NOW() " +
-                        "WHERE execution_id=? AND node_id=? AND attempt=? AND status='running'",
-                json(outputMap(output)), executionId, text(node.get("id")), intValue(execution.get("attempt_count"), 1));
+                        "WHERE execution_id=? AND node_id=? AND attempt=? AND status='running' AND reconciliation IS NULL " +
+                        "AND EXISTS (SELECT 1 FROM workspace_execution WHERE id=? AND worker_id=? AND status='running' AND lease_expires_at>now() FOR UPDATE)",
+                json(outputMap(output)), executionId, text(node.get("id")), intValue(execution.get("attempt_count"), 1), executionId, execution.get("worker_id"));
         if (updated != 1) throw new IllegalStateException("Node completion could not be persisted");
     }
 
