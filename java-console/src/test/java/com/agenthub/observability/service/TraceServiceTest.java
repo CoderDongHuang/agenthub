@@ -14,6 +14,41 @@ import static org.mockito.Mockito.*;
 
 class TraceServiceTest {
 
+    @Test void neverPersistsSpanContentOrUnapprovedMetadata() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        TraceService service = new TraceService(jdbc, new ObjectMapper());
+        UUID trace = UUID.randomUUID();
+        service.addSpan(trace, "tool", "search", "completed", Map.of("prompt", "private"),
+                Map.of("result", "secret"), Map.of("arguments", "secret", "inputTokens", 3, "attempt", "private"), 9);
+        verify(jdbc).update(anyString(), eq(trace), eq("tool"), eq("search"), eq("completed"),
+                eq("{}"), eq("{}"), eq("{\"inputTokens\":3}"), eq(9L));
+    }
+
+    @Test void legacyTraceDetailsCannotExposeStoredContentAndRemainTenantScoped() throws Exception {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID trace = UUID.randomUUID();
+        when(jdbc.queryForList(anyString(), any(Object[].class))).thenReturn(
+                List.of(Map.of("trace_id", trace)), List.of(Map.of("name", "ops@example.com",
+                        "input", "{\"prompt\":\"private\"}", "output", "{\"text\":\"secret\"}",
+                        "metadata", "{\"arguments\":\"secret\",\"inputTokens\":4}")));
+        Map<String, Object> report = new TraceService(jdbc, new ObjectMapper()).get(7L, trace);
+        String payload = new ObjectMapper().writeValueAsString(report);
+        assertFalse(payload.contains("private"));
+        assertFalse(payload.contains("secret"));
+        assertFalse(payload.contains("ops@example.com"));
+        assertTrue(payload.contains("inputTokens"));
+        assertEquals(false, report.get("contentCollected"));
+        verify(jdbc).queryForList(contains("WHERE tenant_id=? AND trace_id=?"), eq(7L), eq(trace));
+    }
+
+    @Test void crossTenantTraceLookupStopsBeforeReadingSpans() {
+        JdbcTemplate jdbc = mock(JdbcTemplate.class);
+        UUID trace = UUID.randomUUID();
+        when(jdbc.queryForList(anyString(), any(Object[].class))).thenReturn(List.of());
+        assertThrows(java.util.NoSuchElementException.class, () -> new TraceService(jdbc, new ObjectMapper()).get(8L, trace));
+        verify(jdbc, times(1)).queryForList(anyString(), any(Object[].class));
+    }
+
     @Test
     void replayRedactsPromptSpanAndSecretsWithoutExecutingTools() throws Exception {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);

@@ -40,7 +40,7 @@ public class TraceService {
                         Object metadata, long durationMs) {
         jdbc.update("INSERT INTO execution_span(trace_id,span_type,name,status,input,output,metadata,completed_at,duration_ms) " +
                         "VALUES (?,?,?,?,?::jsonb,?::jsonb,?::jsonb,NOW(),?)",
-                traceId, type, name, status, json(input), json(output), json(metadata), Math.max(0, durationMs));
+                traceId, type, redact(name), status, "{}", "{}", json(safeMetadata(metadata)), Math.max(0, durationMs));
     }
 
     public void complete(UUID traceId, String status, int inputTokens, int outputTokens, BigDecimal cost,
@@ -71,10 +71,11 @@ public class TraceService {
         if (rows.isEmpty()) throw new NoSuchElementException("Trace not found");
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));
         List<Map<String, Object>> spans = jdbc.queryForList(
-                "SELECT id,span_type,name,status,input::text AS input,output::text AS output," +
+                "SELECT id,span_type,name,status,'{}' AS input,'{}' AS output," +
                         "metadata::text AS metadata,started_at,completed_at,duration_ms FROM execution_span " +
                         "WHERE trace_id=? ORDER BY id", traceId).stream().map(this::normalizeSpan).toList();
         result.put("spans", spans);
+        result.put("contentCollected", false);
         return result;
     }
 
@@ -172,7 +173,7 @@ public class TraceService {
                 INSERT INTO trace_feedback(tenant_id,trace_id,user_id,rating,comment)
                 VALUES (?,?,?,?,?) ON CONFLICT (tenant_id,trace_id,user_id)
                 DO UPDATE SET rating=EXCLUDED.rating,comment=EXCLUDED.comment,created_at=NOW()
-                """, tenantId, traceId, userId, rating, truncate(comment));
+                """, tenantId, traceId, userId, rating, redact(truncate(comment)));
         return jdbc.queryForMap("SELECT id,trace_id,rating,comment,created_at FROM trace_feedback WHERE tenant_id=? AND trace_id=? AND user_id=?",
                 tenantId, traceId, userId);
     }
@@ -188,10 +189,22 @@ public class TraceService {
 
     private Map<String, Object> normalizeSpan(Map<String, Object> row) {
         Map<String, Object> result = new LinkedHashMap<>(row);
-        result.put("input", parse(row.get("input")));
-        result.put("output", parse(row.get("output")));
-        result.put("metadata", parse(row.get("metadata")));
+        result.put("name", redact(row.get("name")));
+        result.put("input", Map.of());
+        result.put("output", Map.of());
+        result.put("metadata", safeMetadata(parse(row.get("metadata"))));
         return result;
+    }
+
+    private Map<String, Object> safeMetadata(Object value) {
+        Map<String, Object> safe = new LinkedHashMap<>();
+        if (value instanceof Map<?, ?> map) {
+            for (String key : List.of("characters", "inputTokens", "outputTokens", "attempt", "durationMs")) {
+                Object item = map.get(key);
+                if (item instanceof Number) safe.put(key, item);
+            }
+        }
+        return safe;
     }
 
     private String truncate(String value) {
