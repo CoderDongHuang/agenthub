@@ -65,6 +65,18 @@ class WorkflowPostgresTest {
             assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, frozen));
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run n JOIN execution_trace t ON t.trace_id=n.trace_id WHERE n.execution_id=? AND n.node_id='sub/nested-agent' AND n.model='original-model' AND t.status='success'", Integer.class, frozen));
             assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM execution_span s JOIN execution_trace t ON s.trace_id=t.trace_id WHERE t.tenant_id=7 AND (s.input<>'{}'::jsonb OR s.output<>'{}'::jsonb)", Integer.class));
+            assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_dependency WHERE execution_id=? AND from_node='entry' AND to_node='out'", Integer.class, execution));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event child JOIN workflow_execution_event parent ON child.parent_event_id=parent.id WHERE child.execution_id=? AND child.node_id='sub/nested-agent' AND child.event_type='node_started' AND parent.node_id='sub'", Integer.class, frozen));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event child JOIN workflow_execution_event cause ON child.causation_id=cause.id WHERE child.execution_id=? AND child.node_id='out' AND child.event_type='node_started' AND cause.node_id='entry' AND cause.event_type='node_completed'", Integer.class, execution));
+            try (var writers = java.util.concurrent.Executors.newFixedThreadPool(4)) {
+                List<java.util.concurrent.Callable<Integer>> tasks = new ArrayList<>();
+                for (int i = 0; i < 24; i++) tasks.add(() -> jdbc.update("INSERT INTO workflow_execution_event(execution_id,event_type,payload) VALUES (?,'test_concurrent','{}'::jsonb)", frozen));
+                for (var future : writers.invokeAll(tasks)) assertEquals(1, future.get());
+            }
+            assertEquals(jdbc.queryForObject("SELECT MAX(sequence) FROM workflow_execution_event WHERE execution_id=?", Long.class, frozen),
+                    jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event WHERE execution_id=?", Long.class, frozen));
+            Map<String, Object> timeline = diagnostics.get(7L, frozen);
+            assertFalse(((List<?>) timeline.get("events")).isEmpty());
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

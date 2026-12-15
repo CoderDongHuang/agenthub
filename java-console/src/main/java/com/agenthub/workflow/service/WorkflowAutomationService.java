@@ -193,6 +193,7 @@ public class WorkflowAutomationService {
                 Long.class, workflowId, tenantId,
                 json(Map.of("workflowId", workflowId, "workflowName", workflow.get("name"), "steps", List.of(), "status", "queued")),
                 json(input), idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey, userId, json(definition));
+        persistDependencies(executionId, definition, "");
         jdbc.update("INSERT INTO workflow_execution_event(execution_id,event_type,payload) VALUES (?,'queued',?::jsonb)",
                 executionId, json(Map.of("source", "manual")));
         return Map.of("executionId", executionId, "workflowId", workflowId, "status", "queued");
@@ -434,7 +435,7 @@ public class WorkflowAutomationService {
                 continue;
             }
             recordNode(executionId, tracked, execution, "running", null);
-            event(executionId, text(tracked.get("id")), "node_started", Map.of("type", text(child.get("type"))));
+            event(executionId, text(tracked.get("id")), "node_started", Map.of("type", text(child.get("type")), "parentNodeId", text(node.get("id"))));
             try {
                 failureInjection.check(text(tracked.get("id")));
                 Object output = executeNode(executionId, tenantId, execution, graph.input(child, input, outputs), tracked, depth);
@@ -565,11 +566,27 @@ public class WorkflowAutomationService {
                 "INSERT INTO workspace_execution(resource_id,tenant_id,execution_type,status,result,input,current_step," +
                         "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued','{}'::jsonb,?::jsonb,0,?,NULL,?::jsonb) RETURNING id",
                 Long.class, workflowId, tenantId, json(payload), source + ":" + trigger.get("id") + ":" + UUID.randomUUID(), json(definition));
+        persistDependencies(executionId, definition, "");
         Map<String, Object> event = Map.of("source", source, "triggerId", trigger.get("id"));
         jdbc.update("INSERT INTO workflow_execution_event(execution_id,event_type,payload) VALUES (?,'trigger_received',?::jsonb)",
                 executionId, json(event));
         jdbc.update("UPDATE workflow_trigger SET last_run_at=NOW(),updated_at=NOW() WHERE id=?", trigger.get("id"));
         return Map.of("executionId", executionId, "workflowId", workflowId, "status", "queued", "source", source);
+    }
+
+    private void persistDependencies(Long executionId, Map<String, Object> definition, String prefix) {
+        WorkflowGraph graph = new WorkflowGraph(definition);
+        for (WorkflowGraph.Edge edge : graph.edges)
+            jdbc.update("INSERT INTO workflow_node_dependency(execution_id,from_node,to_node,dependency_type,input_ref) VALUES (?,?,?,'control',?::jsonb)",
+                    executionId, prefix + edge.source(), prefix + edge.target(), json(Map.of("condition", edge.condition())));
+        for (Map<String, Object> node : graph.nodes) {
+            String target = prefix + text(node.get("id"));
+            for (Map<String, Object> ref : WorkflowGraph.maps(node.get("inputRefs")))
+                jdbc.update("INSERT INTO workflow_node_dependency(execution_id,from_node,to_node,dependency_type,input_ref) VALUES (?,?,?,'input',?::jsonb)",
+                        executionId, prefix + text(ref.get("fromNodeId")), target, json(ref));
+            if (node.get("subflowSnapshot") instanceof Map<?, ?>)
+                persistDependencies(executionId, asMap(node.get("subflowSnapshot")), target + "/");
+        }
     }
 
     private Map<String, Object> getTemplate(Long tenantId, Long templateId) {

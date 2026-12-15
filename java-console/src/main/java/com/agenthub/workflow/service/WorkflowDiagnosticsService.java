@@ -26,6 +26,10 @@ public class WorkflowDiagnosticsService {
         result.put("status", executions.getFirst().get("status"));
         result.put("nodeRuns", runs);
         result.put("failures", currentFailures(runs));
+        result.put("events", jdbc.queryForList("SELECT id,sequence,node_id AS \"nodeId\",event_type AS \"eventType\",created_at AS timestamp," +
+                "parent_event_id AS \"parentEventId\",causation_id AS \"causationId\" FROM workflow_execution_event WHERE execution_id=? ORDER BY sequence", executionId));
+        result.put("dependencies", jdbc.queryForList("SELECT from_node AS \"fromNodeId\",to_node AS \"toNodeId\",dependency_type AS type,input_ref::text AS \"inputRef\" " +
+                "FROM workflow_node_dependency WHERE execution_id=? ORDER BY id", executionId));
         result.put("missingFields", runs.isEmpty() ? List.of("nodeRuns") : List.of());
         if (runs.isEmpty()) result.put("errorType", "UNKNOWN");
         return result;
