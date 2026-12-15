@@ -132,9 +132,11 @@ class WorkflowPostgresTest {
             doThrow(new java.util.concurrent.TimeoutException()).when(injection).check(anyString());
             long toolExecution = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "tools").get("executionId")).longValue();
             service.processQueuedExecutions();
-            assertEquals("NONE", jdbc.queryForObject("SELECT side_effect FROM workflow_node_run WHERE execution_id=? AND node_id='read'", String.class, toolExecution));
+            assertEquals("NONE", jdbc.queryForObject("SELECT DISTINCT side_effect FROM workflow_node_run WHERE execution_id=? AND node_id='read'", String.class, toolExecution));
             assertEquals("NON_IDEMPOTENT", jdbc.queryForObject("SELECT side_effect FROM workflow_node_run WHERE execution_id=? AND node_id='send'", String.class, toolExecution));
             assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, toolExecution));
+            assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='read'", Integer.class, toolExecution));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='send'", Integer.class, toolExecution));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

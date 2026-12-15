@@ -47,7 +47,7 @@ public class WorkflowDiagnosticsService {
         if ("failed".equals(row.get("status")) && row.get("errorType") == null) missing.add("errorType");
         if (!missing.isEmpty()) result.put("errorType", "UNKNOWN");
         result.put("missingFields", missing);
-        result.put("automaticRetryEnabled", false);
+        result.put("automaticRetryEnabled", "NONE".equals(row.get("sideEffect")));
         result.put("manualRetryRequiresSideEffectConfirmation", true);
         if ("failed".equals(row.get("status"))) {
             String type = String.valueOf(result.getOrDefault("errorType", "UNKNOWN"));

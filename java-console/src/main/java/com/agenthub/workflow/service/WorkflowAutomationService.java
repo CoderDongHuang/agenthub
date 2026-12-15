@@ -338,14 +338,18 @@ public class WorkflowAutomationService {
                                int index, Map<String, Map<String, Object>> outputs) {
             String nodeId = text(node.get("id"));
             String type = text(node.getOrDefault("type", "unknown"));
+            int firstAttempt = jdbc.queryForObject("SELECT COALESCE(MAX(attempt),0)+1 FROM workflow_node_run WHERE execution_id=? AND node_id=?", Integer.class, executionId, nodeId);
+            for (int retry = 0; retry < 3; retry++) {
+            Map<String, Object> attemptExecution = new LinkedHashMap<>(execution);
+            attemptExecution.put("attempt_count", firstAttempt + retry);
             event(executionId, nodeId, "node_started", Map.of("type", type, "order", index + 1));
             Object output;
             try {
-                recordNode(executionId, node, execution, "running", null);
+                recordNode(executionId, node, attemptExecution, "running", null);
                 failureInjection.check(nodeId);
                 Map<String, Object> nodeInput = graph.input(node, input, outputs);
-                output = executeNode(executionId, tenantId, execution, nodeInput, node, 0);
-                completeNode(executionId, node, execution, output);
+                output = executeNode(executionId, tenantId, attemptExecution, nodeInput, node, 0);
+                completeNode(executionId, node, attemptExecution, output);
             } catch (Exception exception) {
                 String errorType = errorType(exception, type);
                 Map<String, Object> failed = step(node, index, "failed", Map.of());
@@ -353,15 +357,23 @@ public class WorkflowAutomationService {
                 failed.put("agentId", node.get("agentId"));
                 failed.put("errorType", errorType);
                 failed.put("timestamp", java.time.Instant.now().toString());
-                failed.put("attempt", execution.get("attempt_count"));
+                failed.put("attempt", attemptExecution.get("attempt_count"));
                 failed.put("upstreamInputSource", node.getOrDefault("inputRefs", List.of()));
-                recordNode(executionId, node, execution, "failed", errorType);
+                recordNode(executionId, node, attemptExecution, "failed", errorType);
                 event(executionId, nodeId, "execution_error", failed);
+                if (retry < 2 && "TIMEOUT".equals(errorType) && "NONE".equals(node.get("sideEffect"))) {
+                    event(executionId, nodeId, "node_retry_scheduled", Map.of("attempt", firstAttempt + retry + 1));
+                    try { Thread.sleep(200L << retry); }
+                    catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return new NodeResult(index, nodeId, failed, null, true); }
+                    continue;
+                }
                 return new NodeResult(index, nodeId, failed, null, true);
             }
             Map<String, Object> completed = step(node, index, "completed", output);
             event(executionId, nodeId, "node_completed", completed);
             return new NodeResult(index, nodeId, completed, output, false);
+            }
+            throw new IllegalStateException("Node retry loop exhausted");
     }
 
     private Object executeNode(Long executionId, long tenantId, Map<String, Object> execution,
