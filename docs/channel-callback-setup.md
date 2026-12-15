@@ -1,5 +1,7 @@
 # Channel and callback setup
 
+> implemented · 状态标记更新于 2026-12-15。当前配置参考，外部渠道仍需实际环境验收。
+
 This document describes production channel endpoints without storing secrets. Keep all credential values in the local `.env` file or a production secret manager.
 
 ## Hostname plan

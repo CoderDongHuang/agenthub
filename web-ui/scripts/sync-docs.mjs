@@ -4,6 +4,9 @@ import { resolve } from 'node:path'
 const projectRoot = resolve(import.meta.dirname, '..', '..')
 const publicDocs = resolve(projectRoot, 'web-ui', 'public', 'docs')
 const sharedDocs = [
+  'README.md',
+  'workflow-diagnostics.md',
+  'verification-2026-12-15.md',
   'developer-guide.md',
   'release-notes-v0.1.0.md',
   '实施计划.md',

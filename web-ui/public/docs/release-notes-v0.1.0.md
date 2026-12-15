@@ -1,5 +1,7 @@
 # AgentMesh v0.1.0 Release Notes
 
+> deprecated · 状态标记更新于 2026-12-15。仅适用于 v0.1.0 历史版本。
+
 发布日期：2026-08-22
 
 AgentMesh v0.1.0 提供可在本机完整运行的企业 AI Agent 控制平面。此版本的发布范围是 Alpha / MVP+，不是公网生产 SLA 承诺。

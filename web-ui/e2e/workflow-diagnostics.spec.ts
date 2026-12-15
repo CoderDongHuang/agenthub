@@ -66,3 +66,10 @@ test('a successful retry clears only its historical failure', async ({ page }) =
   await expect(page.locator('.failure-list tbody tr')).toContainText('other')
   await expect(page.locator('.failure-list')).toContainText('Review inputRefs')
 })
+
+test('the reproducible workflow tutorial is served from the docs page', async ({ page }) => {
+  await page.goto('/docs?doc=workflow-diagnostics.md')
+  await expect(page.getByRole('heading', { name: '完成一次成功交接', exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: '安全故障演练', exact: true })).toBeVisible()
+  await expect(page.getByText('diagnostics.failure-injection.enabled=true', { exact: false }).first()).toBeVisible()
+})

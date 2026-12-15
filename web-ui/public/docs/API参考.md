@@ -1,5 +1,7 @@
 # API 参考
 
+> deprecated · 2026-12-15 标记为历史指南，部分功能与命令未按当前版本重新验收。当前操作和限制请参阅工作流使用与故障演练及文档状态索引。
+
 Java 管理面默认地址为 `http://localhost:8080/api`。控制台接口使用 HttpOnly 认证 Cookie；外部 Agent API 使用 `X-API-Key`；Java-Python 内部接口使用内部服务凭据。
 
 ## 统一响应

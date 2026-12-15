@@ -41,6 +41,9 @@ const route = useRoute()
 const router = useRouter()
 const { locale } = useI18n()
 const docs: DocItem[] = [
+  { no: '00', title: '工作流使用与故障演练', desc: '工单输入交接、Agent 接入、隔离故障注入与真实验证边界。', file: 'workflow-diagnostics.md', category: '入门', time: '15 分钟', icon: Reading },
+  { no: '15', title: '文档状态与角色入口', desc: '按角色查找文档，区分已实现能力、规划和历史记录。', file: 'README.md', category: '参考', time: '3 分钟', icon: Document },
+  { no: '16', title: '工作流验证记录', desc: '本轮实际执行的测试、证据位置和未验证范围。', file: 'verification-2026-12-15.md', category: '运维', time: '5 分钟', icon: Document },
   { no: '01', title: '快速开始', desc: '启动三端服务，登录工作台并完成第一次 Agent 对话。', file: '快速开始.md', category: '入门', time: '8 分钟', icon: Reading },
   { no: '02', title: '工作台使用指南', desc: '理解首页、Agent、流程、知识库、审批和审计的协作方式。', file: '工作台使用指南.md', category: '入门', time: '16 分钟', icon: FolderOpened },
   { no: '03', title: '架构设计', desc: 'Java 管理面、Python 执行面、Vue 工作台和数据边界。', file: '架构设计.md', category: '核心概念', time: '18 分钟', icon: Document },
