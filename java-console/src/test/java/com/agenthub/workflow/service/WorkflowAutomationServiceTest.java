@@ -17,7 +17,8 @@ class WorkflowAutomationServiceTest {
     final PythonAgentClient runtime = mock(PythonAgentClient.class);
     final ObjectMapper mapper = new ObjectMapper();
     final WorkflowFailureInjection injection = mock(WorkflowFailureInjection.class);
-    final WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection);
+    final WorkflowDefinitionSnapshot snapshots = mock(WorkflowDefinitionSnapshot.class);
+    final WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection, snapshots);
     final List<List<Object>> writes = new ArrayList<>();
 
     void prepare(Map<String, Object> definition, List<Map<String, Object>> steps) throws Exception {
@@ -36,8 +37,9 @@ class WorkflowAutomationServiceTest {
 
     @Test void workerHandsAgentOutputToNextAgentAndHonorsSavedOrder() throws Exception {
         prepare(Map.of("nodes", List.of(Map.of("id", "b", "type", "agent", "agentId", 2,
+                "agentSnapshot", Map.of("version", 3, "config", Map.of("model", "frozen")),
                 "inputRefs", List.of(Map.of("fromNodeId", "a", "outputKey", "result"))),
-                Map.of("id", "a", "type", "agent", "agentId", 1)), "edges", List.of(Map.of("source", "a", "target", "b"))), List.of());
+                Map.of("id", "a", "type", "agent", "agentId", 1, "agentSnapshot", Map.of("version", 2, "config", Map.of("model", "frozen")))), "edges", List.of(Map.of("source", "a", "target", "b"))), List.of());
         List<ExecutionRequest> requests = new ArrayList<>();
         doAnswer(invocation -> {
             ExecutionRequest request = invocation.getArgument(0);
@@ -49,6 +51,8 @@ class WorkflowAutomationServiceTest {
         service.processQueuedExecutions();
         assertEquals(2, requests.size());
         assertEquals("1", requests.getFirst().getAgentId());
+        assertEquals("2", requests.getFirst().getVariablesOrThrow("agent_version"));
+        assertTrue(requests.getFirst().getVariablesOrThrow("agent_snapshot").contains("frozen"));
         assertTrue(requests.get(1).getMessage().contains("artifact-1"));
         assertFalse(requests.get(1).getMessage().contains("original"));
         assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workspace_execution SET status=?") && "completed".equals(write.get(1))));

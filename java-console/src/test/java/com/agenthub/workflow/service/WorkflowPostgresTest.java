@@ -25,7 +25,8 @@ class WorkflowPostgresTest {
             Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema).load().migrate();
             ObjectMapper mapper = new ObjectMapper();
             PythonAgentClient runtime = mock(PythonAgentClient.class);
-            WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", mock(WorkflowFailureInjection.class));
+            WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", mock(WorkflowFailureInjection.class),
+                    new WorkflowDefinitionSnapshot(jdbc, mapper, new com.agenthub.release.service.AgentVersionService(jdbc, mapper)));
             Map<String, Object> definition = Map.of("nodes", List.of(Map.of("id", "entry", "type", "entry"),
                     Map.of("id", "out", "type", "output", "inputRefs", List.of(Map.of("fromNodeId", "entry", "outputKey", "message")))));
             Long workflow = jdbc.queryForObject("INSERT INTO workspace_resource(tenant_id,resource_type,resource_key,name,config) VALUES (7,'workflow','test','test',?::jsonb) RETURNING id", Long.class, mapper.writeValueAsString(definition));
@@ -46,6 +47,21 @@ class WorkflowPostgresTest {
             assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event WHERE execution_id=? AND event_type='execution_error' AND node_id IS NOT NULL AND payload->>'errorType'='VALIDATION_ERROR'", Integer.class, failed));
             assertThrows(NoSuchElementException.class, () -> diagnostics.get(8, failed));
             verifyNoInteractions(runtime);
+            Long agent = jdbc.queryForObject("INSERT INTO agent_definition(tenant_id,name,system_prompt,model,status) VALUES (7,'Frozen','original prompt','original-model','published') RETURNING id", Long.class);
+            Map<String, Object> childDefinition = Map.of("nodes", List.of(Map.of("id", "nested-agent", "type", "agent", "agentId", agent)));
+            Long template = jdbc.queryForObject("INSERT INTO workflow_template(tenant_id,template_key,name,config) VALUES (7,'nested','nested',?::jsonb) RETURNING id", Long.class, mapper.writeValueAsString(childDefinition));
+            Map<String, Object> nested = Map.of("nodes", List.of(Map.of("id", "sub", "type", "subflow", "templateId", template)));
+            jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(nested), workflow);
+            long frozen = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of("message", "test"), "frozen").get("executionId")).longValue();
+            jdbc.update("UPDATE agent_definition SET model='changed-model',system_prompt='changed' WHERE id=?", agent);
+            jdbc.update("UPDATE workflow_template SET config='{}'::jsonb WHERE id=?", template);
+            var request = org.mockito.ArgumentCaptor.forClass(com.agenthub.grpc.stub.ExecutionRequest.class);
+            service.processQueuedExecutions();
+            verify(runtime).executeAgent(request.capture(), any(), any(), any());
+            Map<?, ?> config = mapper.readValue(request.getValue().getVariablesOrThrow("agent_snapshot"), Map.class);
+            assertEquals("original-model", config.get("model"));
+            assertEquals("original prompt", config.get("systemPrompt"));
+            assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, frozen));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

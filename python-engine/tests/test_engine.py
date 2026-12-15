@@ -2,6 +2,8 @@
 import asyncio
 import sys
 import os
+import json
+import pytest
 from unittest.mock import MagicMock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -119,6 +121,38 @@ def test_runtime_overrides_apply_version_and_routing_decisions():
     assert resolved["temperature"] == 0.2
     assert resolved["max_tokens"] == 1024
     assert resolved["agent_version"] == "3"
+
+
+def test_workflow_snapshot_preserves_empty_prompt_and_rejects_missing_config():
+    engine = AgentEngine(LLMClient(), ToolExecutor(), InMemorySessionManager())
+    frozen = engine._snapshot_config(json.dumps({"name": "Frozen", "model": "gpt-4o-mini",
+                                                "systemPrompt": "", "temperature": 0, "maxTokens": 64}))
+    assert frozen["system_prompt"] == ""
+    assert frozen["temperature"] == 0
+    assert frozen["max_tokens"] == 64
+    with pytest.raises((ValueError, KeyError)):
+        engine._snapshot_config("{}")
+    with pytest.raises(ValueError):
+        engine._snapshot_config("[]")
+
+
+def test_workflow_execution_never_loads_live_agent_configuration():
+    from unittest.mock import AsyncMock
+    os.environ["AGENTHUB_DEMO_MODE"] = "true"
+    engine = AgentEngine(LLMClient(), ToolExecutor(), InMemorySessionManager())
+    engine._load_agent_config = AsyncMock(side_effect=AssertionError("live configuration accessed"))
+    req = agent_hub_pb2.ExecutionRequest(session_id="frozen", agent_id="1", tenant_id="7", channel="workflow",
+        message="test", variables={"agent_snapshot": json.dumps({"name": "Frozen", "model": "gpt-4o-mini",
+            "systemPrompt": "", "temperature": 0, "maxTokens": 64})})
+    async def run():
+        return [r async for r in engine.execute(req)]
+    responses = asyncio.run(run())
+    engine._load_agent_config.assert_not_awaited()
+    assert all(r.type != agent_hub_pb2.ExecutionResponse.ERROR for r in responses)
+    req.variables["agent_snapshot"] = "{}"
+    responses = asyncio.run(run())
+    assert responses[-1].type == agent_hub_pb2.ExecutionResponse.ERROR
+    engine._load_agent_config.assert_not_awaited()
 
 
 if __name__ == "__main__":

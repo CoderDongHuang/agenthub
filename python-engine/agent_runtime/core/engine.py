@@ -86,9 +86,12 @@ class AgentEngine:
             session = await self.session_manager.get_or_create(session_id, request.tenant_id)
             history = session.get("messages", [])
 
-            # 2. 加载 Agent 配置（Phase 1: 使用硬编码配置，后续从 Java 获取）
-            agent_config = await self._load_agent_config(request.agent_id, request.tenant_id)
+            # Workflow executions carry the configuration frozen by the control plane.
             runtime_variables = dict(request.variables)
+            if request.channel == "workflow":
+                agent_config = self._snapshot_config(runtime_variables.get("agent_snapshot", ""))
+            else:
+                agent_config = await self._load_agent_config(request.agent_id, request.tenant_id)
             agent_config = self._apply_runtime_overrides(agent_config, runtime_variables)
 
             # 3. 获取 LLM 并绑定工具
@@ -328,6 +331,23 @@ class AgentEngine:
         session["messages"] = history[-100:]
         await self.session_manager.save(session_id, session, tenant_id)
 
+    def _snapshot_config(self, raw: str) -> Dict[str, Any]:
+        config = json.loads(raw)
+        if not isinstance(config, dict):
+            raise ValueError("Invalid workflow Agent snapshot")
+        for field in ("name", "model", "systemPrompt"):
+            if not isinstance(config.get(field), str):
+                raise ValueError("Incomplete workflow Agent snapshot")
+        if not config["model"].strip():
+            raise ValueError("Workflow Agent snapshot requires a model")
+        temperature = float(config["temperature"])
+        max_tokens = int(config["maxTokens"])
+        if not 0 <= temperature <= 2 or max_tokens <= 0:
+            raise ValueError("Invalid workflow Agent snapshot parameters")
+        return {"name": config["name"], "model": config["model"],
+                "system_prompt": config["systemPrompt"], "temperature": temperature,
+                "max_tokens": max_tokens}
+
     def _apply_runtime_overrides(self, config: Dict[str, Any], variables: Dict[str, str]) -> Dict[str, Any]:
         """Apply the version and routing decision made by the Java control plane."""
         resolved = dict(config)
@@ -338,7 +358,7 @@ class AgentEngine:
         }
         for source, target in mappings.items():
             value = variables.get(source)
-            if value:
+            if value is not None:
                 resolved[target] = value
         try:
             if variables.get("temperature_override"):

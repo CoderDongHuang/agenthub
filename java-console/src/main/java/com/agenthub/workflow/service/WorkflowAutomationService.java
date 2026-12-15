@@ -33,17 +33,19 @@ public class WorkflowAutomationService {
             .connectTimeout(Duration.ofSeconds(5)).build();
     private final String internalToken;
     private final WorkflowFailureInjection failureInjection;
+    private final WorkflowDefinitionSnapshot snapshots;
 
     public WorkflowAutomationService(JdbcTemplate jdbc, ObjectMapper mapper, PythonAgentClient runtime,
                                      @Value("${python.runtime.base-url:http://localhost:8000}") String runtimeUrl,
                                      @Value("${agenthub.internal-token}") String internalToken,
-                                     WorkflowFailureInjection failureInjection) {
+                                     WorkflowFailureInjection failureInjection, WorkflowDefinitionSnapshot snapshots) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.runtime = runtime;
         this.runtimeUrl = runtimeUrl.replaceAll("/+$", "");
         this.internalToken = internalToken;
         this.failureInjection = failureInjection;
+        this.snapshots = snapshots;
     }
 
     public List<Map<String, Object>> templates(Long tenantId) {
@@ -181,6 +183,7 @@ public class WorkflowAutomationService {
                     tenantId, workflowId, idempotencyKey);
             if (!existing.isEmpty()) return normalizeExecution(existing.getFirst());
         }
+        definition = snapshots.capture(tenantId, definition, UUID.randomUUID().toString());
         Long executionId = jdbc.queryForObject(
                 "INSERT INTO workspace_execution(resource_id,tenant_id,execution_type,status,result,input,current_step," +
                         "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued',?::jsonb,?::jsonb,0,?,?,?::jsonb) RETURNING id",
@@ -330,9 +333,13 @@ public class WorkflowAutomationService {
         StringBuilder reply = new StringBuilder();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicReference<String> runtimeError = new AtomicReference<>();
+        Map<String, Object> snapshot = asMap(node.get("agentSnapshot"));
+        if (snapshot.isEmpty()) throw new WorkflowGraph.DependencyMissingException("Agent snapshot is missing. Create a new execution.");
         ExecutionRequest request = ExecutionRequest.newBuilder()
-                .setSessionId("workflow-" + executionId + "-" + text(node.get("id")))
+                .setSessionId("workflow-" + executionId + "-" + text(node.get("id")) + "-" + execution.get("attempt_count"))
                 .setAgentId(String.valueOf(agentId)).setTenantId(String.valueOf(tenantId))
+                .putVariables("agent_snapshot", json(snapshot.get("config")))
+                .putVariables("agent_version", text(snapshot.get("version")))
                 .setUserId(text(execution.get("created_by"))).setMessage(message).setChannel("workflow").build();
         runtime.executeAgent(request, response -> {
             if (response.getType() == ExecutionResponse.Type.TEXT) reply.append(response.getContent());
@@ -376,8 +383,8 @@ public class WorkflowAutomationService {
                                   Map<String, Object> input, Map<String, Object> node, int depth) {
         long templateId = number(node.get("templateId"), -1);
         if (templateId < 1) throw new IllegalArgumentException("Subflow node requires templateId");
-        Map<String, Object> template = getTemplate(tenantId, templateId);
-        Map<String, Object> definition = asMap(template.get("config"));
+        Map<String, Object> definition = asMap(node.get("subflowSnapshot"));
+        if (definition.isEmpty()) throw new WorkflowGraph.DependencyMissingException("Subflow snapshot is missing. Create a new execution.");
         WorkflowGraph graph = new WorkflowGraph(definition);
         Map<String, Map<String, Object>> outputs = new LinkedHashMap<>();
         for (Map<String, Object> child : graph.nodes) {
@@ -493,6 +500,7 @@ public class WorkflowAutomationService {
         Long tenantId = ((Number) trigger.get("tenant_id")).longValue();
         Map<String, Object> definition = parseMap(requireWorkflow(tenantId, workflowId).get("config"));
         new WorkflowGraph(definition);
+        definition = snapshots.capture(tenantId, definition, UUID.randomUUID().toString());
         Long executionId = jdbc.queryForObject(
                 "INSERT INTO workspace_execution(resource_id,tenant_id,execution_type,status,result,input,current_step," +
                         "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued','{}'::jsonb,?::jsonb,0,?,NULL,?::jsonb) RETURNING id",
