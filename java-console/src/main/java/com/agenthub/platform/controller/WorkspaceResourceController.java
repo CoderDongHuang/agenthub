@@ -127,10 +127,18 @@ public class WorkspaceResourceController {
     public ApiResponse<Map<String, Object>> transitionWorkflow(@PathVariable Long executionId,
             @RequestBody Map<String, Object> body) {
         List<Map<String, Object>> rows = jdbc.queryForList(
-                "SELECT we.id, we.status, we.result::text AS result FROM workspace_execution we " +
+                "SELECT we.id, we.status, we.result::text AS result, we.created_by AS execution_owner, wr.created_by AS workflow_owner FROM workspace_execution we " +
                         "JOIN workspace_resource wr ON wr.id=we.resource_id WHERE we.id=? AND we.tenant_id=? AND wr.tenant_id=? FOR UPDATE",
                 executionId, currentUser.tenantId(), currentUser.tenantId());
         if (rows.isEmpty()) return ApiResponse.error(404, "Execution not found");
+        Map<String, Object> execution = rows.getFirst();
+        Long userId = currentUser.userId();
+        var authentication = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        boolean admin = authentication != null && authentication.getAuthorities().stream()
+                .anyMatch(authority -> "ROLE_ADMIN".equals(authority.getAuthority()));
+        boolean owner = userId != null && java.util.stream.Stream.of(execution.get("execution_owner"), execution.get("workflow_owner"))
+                .anyMatch(value -> value instanceof Number number && number.longValue() == userId.longValue());
+        if (!admin && !owner) return ApiResponse.error(403, "Only the execution initiator, workflow owner or administrator may change this execution");
         String action = text(body.get("action"));
         String priorStatus = text(rows.getFirst().get("status"));
         if ("approve".equals(action) || "reject".equals(action)) {
