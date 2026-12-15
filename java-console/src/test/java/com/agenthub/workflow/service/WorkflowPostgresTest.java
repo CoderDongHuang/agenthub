@@ -106,6 +106,12 @@ class WorkflowPostgresTest {
             reset(injection);
             WorkflowDiagnosticsService diagnostics = new WorkflowDiagnosticsService(jdbc);
             Map<String, Object> report = diagnostics.get(7, failed);
+            var summary = diagnostics.forUser(7, failed, 98765, false);
+            assertEquals(true, summary.get("summaryOnly"));
+            assertFalse(summary.containsKey("graph"));
+            assertFalse(summary.toString().contains("upstreamInputSource"));
+            assertTrue(diagnostics.forUser(7, failed, 2, false).containsKey("graph"));
+            assertThrows(NoSuchElementException.class, () -> diagnostics.forUser(8, failed, 2, true));
             assertEquals("failed", report.get("status"));
             assertEquals(3, ((List<?>) report.get("failures")).size());
             assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event WHERE execution_id=? AND event_type='execution_error' AND node_id IS NOT NULL AND payload->>'errorType'='VALIDATION_ERROR'", Integer.class, failed));

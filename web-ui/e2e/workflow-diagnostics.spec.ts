@@ -54,6 +54,28 @@ test('nested drafts save a new template reference without changing the execution
   expect((await request).postDataJSON().config.nodes.at(-1).templateId).toBe(88)
 })
 
+test('restricted diagnostics omit context and retry controls', async ({ page }) => {
+  await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: {
+    summaryOnly: true, nodeRuns: [{ nodeId: 'limited', status: 'failed', attempt: 1, errorType: 'TIMEOUT' }],
+  } } }))
+  await page.goto('/console/workflows')
+  await expect(page.locator('.failure-list')).toContainText('limited')
+  await expect(page.locator('.studio-shell')).toHaveCount(0)
+  await expect(page.getByText('重试执行')).toHaveCount(0)
+})
+
+test('uncertain dispatch requires an explicit admin decision before retry', async ({ page }) => {
+  await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: { nodeRuns: [
+    { nodeId: 'send', status: 'failed', attempt: 3, dispatchId: 'dispatch', requiresReconciliation: true, missingFields: [] },
+  ] } } }))
+  await page.goto('/console/workflows')
+  await page.getByText('确认未执行', { exact: true }).click()
+  await expect(page.getByText('重试执行')).toHaveCount(0)
+  const request = page.waitForRequest(req => req.url().endsWith('/transition'))
+  await page.locator('.el-message-box__btns .el-button--primary').click()
+  expect((await request).postDataJSON()).toEqual({ action: 'reconcile', decision: 'not_applied', nodeId: 'send', attempt: 3, dispatchId: 'dispatch' })
+})
+
 test('diagnostic errors remain visible', async ({ page }) => {
   await page.route('**/diagnostics', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
   await page.goto('/console/workflows')

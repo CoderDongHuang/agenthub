@@ -1,11 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Check, CircleCheck, Close, Connection, Plus, Promotion, Refresh, SetUp, VideoPlay } from '@element-plus/icons-vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { useAuthStore } from '../../stores/auth'
 import { useI18n } from 'vue-i18n'
 import api from '../../api'
 
 const { locale } = useI18n()
+const auth = useAuthStore()
+const summaryOnly = ref(false)
+interface NodeRun { dispatchId?: string; requiresReconciliation?: boolean; constraintViolated?: string }
 
 type NodeType = 'entry' | 'agent' | 'approval' | 'tool' | 'output' | 'branch' | 'subflow'
 type NodeId = string | number
@@ -66,6 +70,29 @@ const workflow = ref<WorkflowResource | null>(null)
 const resources = ref<WorkflowResource[]>([])
 const executionId = ref<number>()
 const diagnostics = ref<NodeRun[]>([])
+const pending = computed(() => diagnostics.value.filter(row => row.requiresReconciliation))
+
+async function reconcile(row: NodeRun, decision: 'applied' | 'not_applied') {
+  const id = executionId.value
+  if (!id || !auth.isAdmin || transitioning.value) return
+  transitioning.value = true
+  try {
+    let artifact
+    if (decision === 'applied') {
+      const answer = await ElMessageBox.prompt('已核实的结果对象（JSON）', `登记已执行：${row.nodeId}`, { inputType: 'textarea' })
+      artifact = JSON.parse(answer.value)
+      if (!artifact || typeof artifact !== 'object' || Array.isArray(artifact)) throw new Error('需要 JSON 对象')
+    } else await ElMessageBox.confirm(`确认外部系统未执行 ${row.nodeId}，且没有仍在处理的请求？重试会重新派发。`, '确认未执行')
+    if (executionId.value !== id) return
+    const response = await api.post(`/workspace/workflow/executions/${id}/transition`, {
+      action: 'reconcile', nodeId: row.nodeId, dispatchId: row.dispatchId, attempt: row.attempt, decision, artifact,
+    }) as any
+    if (response.code !== 200) throw new Error(response.message)
+    await loadDiagnostics()
+  } catch (e: any) {
+    if (e !== 'cancel' && e !== 'close') ElMessage.error(e?.message || '对账失败')
+  } finally { transitioning.value = false }
+}
 const diagnosticError = ref('')
 const executionGraph = ref<{ nodes: FlowNode[]; edges: FlowEdge[]; missingFields?: string[] }>()
 const events = ref<WorkflowEvent[]>([])
@@ -160,6 +187,8 @@ async function selectWorkflow(id: number) {
 }
 
 async function loadDiagnostics() {
+  const id = executionId.value
+  summaryOnly.value = false
   confirmSideEffects.value = false
   diagnostics.value = []
   executionGraph.value = undefined
@@ -169,6 +198,8 @@ async function loadDiagnostics() {
   try {
     const response = await api.get('/workspace/workflow/executions/' + executionId.value + '/diagnostics') as any
     if (response.code !== 200) throw new Error(response.message)
+    if (id !== executionId.value) return
+    summaryOnly.value = response.data.summaryOnly === true
     diagnostics.value = response.data.nodeRuns
     executionGraph.value = response.data.graph
     events.value = response.data.events || []
@@ -177,6 +208,7 @@ async function loadDiagnostics() {
 }
 
 function editDefinition() {
+  summaryOnly.value = false
   executionId.value = undefined
   executionGraph.value = undefined
   diagnostics.value = []
@@ -338,7 +370,14 @@ onMounted(load)
 
     <section v-if="executionId" class="execution-actions" aria-label="执行操作">
       <button class="console-secondary" :disabled="transitioning" @click="refreshExecutions"><el-icon><Refresh /></el-icon>刷新执行</button>
-      <template v-if="displayedExecution?.status === 'failed'">
+      <div v-for="row in pending" :key="row.dispatchId" class="approval-actions">
+        <span>待对账：{{ row.nodeId }} · {{ row.dispatchId }}</span>
+        <template v-if="auth.isAdmin">
+          <button class="console-secondary" :disabled="transitioning" @click="reconcile(row, 'applied')">登记已执行</button>
+          <button class="console-secondary" :disabled="transitioning" @click="reconcile(row, 'not_applied')">确认未执行</button>
+        </template>
+      </div>
+      <template v-if="displayedExecution?.status === 'failed' && !summaryOnly && !pending.length">
         <label><input v-model="confirmSideEffects" type="checkbox" />我已核对外部动作并确认重试的副作用</label>
         <button class="console-secondary" :disabled="!confirmSideEffects || transitioning" @click="transitionExecution('retry')"><el-icon><Refresh /></el-icon>重试执行</button>
       </template>
@@ -348,7 +387,7 @@ onMounted(load)
         <button class="console-secondary" :disabled="transitioning" @click="transitionExecution('reject', node.nodeId)"><el-icon><Close /></el-icon>拒绝</button>
       </div>
     </section>
-    <div class="studio-shell" :inert="saving">
+    <div v-if="!summaryOnly" class="studio-shell" :inert="saving">
       <aside class="node-palette" :inert="Boolean(executionId)">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
         <button v-if="!parents.length" @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
@@ -390,10 +429,13 @@ onMounted(load)
     <section class="failure-list" aria-label="节点诊断">
       <h2>节点诊断</h2>
       <p v-if="diagnosticError" role="alert">{{ diagnosticError }}</p>
+      <table v-else-if="summaryOnly"><thead><tr><th>节点</th><th>状态</th><th>错误类型</th></tr></thead>
+        <tbody><tr v-for="run in diagnostics" :key="run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.status }}</td><td>{{ run.errorType || '—' }}</td></tr></tbody>
+      </table>
       <p v-else-if="!failedNodes.length">{{ executionId ? '当前没有失败节点记录' : '暂无执行记录' }}</p>
       <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th><th>建议</th></tr></thead><tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="selectedId = run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td><td>{{ run.suggestedAction || '—' }}<small v-if="run.ruleId"> · {{ run.ruleId }}</small></td></tr></tbody></table>
     </section>
-    <section v-if="executionId" class="execution-timeline" aria-label="执行时间线">
+    <section v-if="executionId && !summaryOnly" class="execution-timeline" aria-label="执行时间线">
       <h2>执行时间线</h2>
       <p v-if="!events.length">UNKNOWN · 暂无事件记录</p>
       <ol v-else><li v-for="event in events" :key="event.id" :data-sequence="event.sequence"><strong>#{{ event.sequence }} · {{ event.eventType }}</strong><span>{{ event.nodeId || '流程' }} · {{ event.timestamp }}</span><small v-if="event.parentEventId || event.causationId">父事件 {{ event.parentEventId || '—' }} · 来源事件 {{ event.causationId || '—' }}</small></li></ol>

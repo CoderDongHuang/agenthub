@@ -8,6 +8,13 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class WorkflowDiagnosticsServiceTest {
+    @Test void selectsSpecificRuleAndPrioritizesUncertainDispatch() {
+        var row = new HashMap<String, Object>(Map.of("nodeId", "a", "nodeType", "agent", "agentId", 7,
+                "executionId", 1, "attempt", 1, "timestamp", "now", "status", "failed", "errorType", "TIMEOUT"));
+        assertEquals("agent_deadline", WorkflowDiagnosticsService.normalize(row).get("constraintViolated"));
+        row.put("requiresReconciliation", true);
+        assertEquals("workflow.dispatch.uncertain", WorkflowDiagnosticsService.normalize(row).get("ruleId"));
+    }
     @Test void returnsEveryFailureWithoutInputOrOutputContent() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         when(jdbc.queryForList(anyString(), any(Object[].class))).thenReturn(List.of(Map.of("status", "failed")),

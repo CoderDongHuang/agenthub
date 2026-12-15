@@ -199,7 +199,9 @@ public class WorkspaceResourceController {
 
     @GetMapping("/workflow/executions/{executionId}/diagnostics")
     public ApiResponse<Map<String, Object>> workflowDiagnostics(@PathVariable Long executionId) {
-        return ApiResponse.ok(workflowDiagnostics.get(currentUser.tenantId(), executionId));
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        boolean admin = auth != null && auth.getAuthorities().stream().anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+        return ApiResponse.ok(workflowDiagnostics.forUser(currentUser.tenantId(), executionId, currentUser.userId(), admin));
     }
 
     private Map<String, Object> normalizeExecution(Map<String, Object> row) {

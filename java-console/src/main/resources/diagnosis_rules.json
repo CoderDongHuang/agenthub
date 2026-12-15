@@ -1,0 +1,10 @@
+[
+  {"id":"workflow.dispatch.uncertain","pending":true,"constraint":"dispatch_outcome_unverified","action":"请管理员先核对外部动作结果，再决定复用产物或重新执行。"},
+  {"id":"workflow.agent.timeout","error":"TIMEOUT","node":"agent","constraint":"agent_deadline","action":"检查模型服务延迟、调用限额和工具调用记录，确认外部动作结果。"},
+  {"id":"workflow.error.timeout","error":"TIMEOUT","constraint":"execution_deadline","action":"Check provider availability and time limits. Review side effects before retrying."},
+  {"id":"workflow.error.dependency_missing","error":"DEPENDENCY_MISSING","constraint":"required_input","action":"核对输入引用、上游输出字段和分支条件。"},
+  {"id":"workflow.error.validation_error","error":"VALIDATION_ERROR","constraint":"node_validation","action":"核对节点配置和必填字段。"},
+  {"id":"workflow.error.policy_rejected","error":"POLICY_REJECTED","constraint":"execution_policy","action":"请管理员核对工具策略及当前权限。"},
+  {"id":"workflow.error.tool_error","error":"TOOL_ERROR","constraint":"UNKNOWN","action":"检查工具状态和配置，重试前核对外部动作结果。"},
+  {"id":"workflow.error.unknown","constraint":"UNKNOWN","action":"现有证据不足，请查看已授权的运行日志。"}
+]

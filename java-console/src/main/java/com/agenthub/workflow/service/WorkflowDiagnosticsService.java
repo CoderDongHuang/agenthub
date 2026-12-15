@@ -10,10 +10,43 @@ public class WorkflowDiagnosticsService {
     private final JdbcTemplate jdbc;
     public WorkflowDiagnosticsService(JdbcTemplate jdbc) { this.jdbc = jdbc; }
 
+    private record Rule(String id, String error, String node, Boolean pending, String constraint, String action) {
+        boolean matches(Map<String, Object> run) {
+            return (error == null || error.equals(run.get("errorType"))) && (node == null || node.equals(run.get("nodeType")))
+                    && (pending == null || pending.equals(run.get("requiresReconciliation")));
+        }
+    }
+    private static final List<Rule> RULES = loadRules();
+    private static List<Rule> loadRules() {
+        try (var stream = WorkflowDiagnosticsService.class.getResourceAsStream("/diagnosis_rules.json")) {
+            return List.of(MAPPER.readValue(stream, Rule[].class));
+        } catch (java.io.IOException e) { throw new ExceptionInInitializerError(e); }
+    }
+
+    public Map<String, Object> forUser(long tenant, long execution, long actor, boolean admin) {
+        if (admin || Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM workspace_execution e JOIN workspace_resource r ON e.resource_id=r.id
+                WHERE e.id=? AND e.tenant_id=? AND r.tenant_id=? AND (e.created_by=? OR r.created_by=?))
+                """, Boolean.class, execution, tenant, tenant, actor, actor))) return get(tenant, execution);
+        var rows = jdbc.queryForList("SELECT status FROM workspace_execution WHERE tenant_id=? AND id=?", tenant, execution);
+        if (rows.isEmpty()) throw new NoSuchElementException("Execution not found");
+        var runs = jdbc.queryForList("""
+                SELECT DISTINCT ON (node_id) node_id AS "nodeId",status,attempt,
+                  CASE WHEN status='failed' THEN COALESCE(error_type,'UNKNOWN') END AS "errorType"
+                FROM workflow_node_run WHERE execution_id=? ORDER BY node_id,attempt DESC
+                """, execution);
+        return Map.of("executionId", execution, "status", rows.getFirst().get("status"), "summaryOnly", true,
+                "nodeRuns", runs, "failures", currentFailures(runs), "missingFields", runs.isEmpty() ? List.of("nodeRuns") : List.of());
+    }
+
     public Map<String, Object> get(long tenantId, long executionId) {
         List<Map<String, Object>> executions = jdbc.queryForList(
                 "SELECT id,status,definition_snapshot::text AS snapshot FROM workspace_execution WHERE id=? AND tenant_id=?", executionId, tenantId);
         if (executions.isEmpty()) throw new NoSuchElementException("Execution not found");
+        Map<String, String> types = new HashMap<>();
+        try {
+            collectTypes(MAPPER.readTree(String.valueOf(executions.getFirst().get("snapshot"))), "", types);
+        } catch (java.io.IOException ignored) { /* snapshotGraph reports malformed definitions */ }
         List<Map<String, Object>> runs = jdbc.queryForList("""
                 SELECT run.execution_id AS "executionId",run.node_id AS "nodeId",run.agent_id AS "agentId",
                        run.status,run.error_type AS "errorType",run.attempt,run.recorded_at AS timestamp,
@@ -25,7 +58,11 @@ public class WorkflowDiagnosticsService {
                        run.upstream_input_source::text AS "upstreamInputSource"
                 FROM workflow_node_run run JOIN workspace_execution execution ON execution.id=run.execution_id
                 WHERE execution.id=? AND execution.tenant_id=? ORDER BY run.recorded_at,run.node_id,run.attempt
-                """, executionId, tenantId).stream().map(WorkflowDiagnosticsService::normalize).toList();
+                """, executionId, tenantId).stream().map(row -> {
+                    var typed = new LinkedHashMap<>(row);
+                    typed.put("nodeType", types.getOrDefault(String.valueOf(row.get("nodeId")), "UNKNOWN"));
+                    return normalize(typed);
+                }).toList();
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("executionId", executionId);
         result.put("status", executions.getFirst().get("status"));
@@ -41,13 +78,22 @@ public class WorkflowDiagnosticsService {
         return result;
     }
 
+    private static void collectTypes(com.fasterxml.jackson.databind.JsonNode graph, String prefix, Map<String, String> types) {
+        for (var node : graph.path("nodes")) {
+            String path = prefix + node.path("id").asText();
+            types.put(path, node.path("type").asText("UNKNOWN"));
+            if (node.has("subflowSnapshot")) collectTypes(node.path("subflowSnapshot"), path + "/", types);
+        }
+    }
+
     static Map<String, Object> normalize(Map<String, Object> row) {
         Map<String, Object> result = new LinkedHashMap<>(row);
         List<String> missing = new ArrayList<>();
         for (String key : List.of("executionId", "nodeId", "status", "attempt", "timestamp")) {
             if (row.get(key) == null || String.valueOf(row.get(key)).isBlank()) missing.add(key);
         }
-        if ("failed".equals(row.get("status")) && row.get("errorType") == null) missing.add("errorType");
+        if ("agent".equals(row.get("nodeType")) && row.get("agentId") == null) missing.add("agentId");
+        if ("failed".equals(row.get("status")) && (row.get("errorType") == null || row.get("errorType").toString().isBlank())) missing.add("errorType");
         if (!missing.isEmpty()) result.put("errorType", "UNKNOWN");
         result.put("missingFields", missing);
         boolean safe = "NONE".equals(row.get("sideEffect")) || "IDEMPOTENT".equals(row.get("sideEffect"));
@@ -55,18 +101,17 @@ public class WorkflowDiagnosticsService {
         result.put("automaticRetryErrorTypes", safe ? List.of("TIMEOUT") : List.of());
         result.put("maxAttemptsPerRun", safe ? 3 : 1);
         result.put("manualRetryRequiresSideEffectConfirmation", true);
-        if ("failed".equals(row.get("status"))) {
+        if (Boolean.TRUE.equals(row.get("requiresReconciliation"))) {
+            result.put("status", "failed");
+            result.put("errorType", "UNKNOWN");
+        }
+        if ("failed".equals(result.get("status"))) {
             String type = String.valueOf(result.getOrDefault("errorType", "UNKNOWN"));
-            result.put("ruleId", "workflow.error." + type.toLowerCase(Locale.ROOT));
+            Rule rule = RULES.stream().filter(r -> r.matches(result)).findFirst().orElseThrow();
+            result.put("ruleId", rule.id());
+            result.put("constraintViolated", rule.constraint());
             result.put("evidence", Map.of("errorType", type, "basis", "recorded_error_classification"));
-            result.put("suggestedAction", switch (type) {
-                case "TIMEOUT" -> "Check provider availability and time limits. Review side effects before retrying.";
-                case "DEPENDENCY_MISSING" -> "Check inputRefs, upstream outputs and branch conditions.";
-                case "VALIDATION_ERROR" -> "Check the node configuration and required output fields.";
-                case "POLICY_REJECTED" -> "Ask an administrator to review the applicable policy or permission.";
-                case "TOOL_ERROR" -> "Check tool availability and credentials. Confirm whether the external action completed before retrying.";
-                default -> "Inspect authorized runtime logs. Missing evidence cannot establish a root cause.";
-            });
+            result.put("suggestedAction", rule.action());
         }
         return result;
     }
