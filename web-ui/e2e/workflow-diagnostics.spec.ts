@@ -54,3 +54,15 @@ test('a failed save prevents workflow execution', async ({ page }) => {
   await expect(page.getByText('invalid graph', { exact: true })).toBeVisible()
   expect(runs).toBe(0)
 })
+
+test('a successful retry clears only its historical failure', async ({ page }) => {
+  await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: { nodeRuns: [
+    { nodeId: 'later', status: 'failed', attempt: 1, missingFields: [] },
+    { nodeId: 'other', status: 'failed', attempt: 1, missingFields: [], suggestedAction: 'Review inputRefs', ruleId: 'workflow.error.dependency_missing' },
+    { nodeId: 'later', status: 'completed', attempt: 2, missingFields: [] },
+  ] } } }))
+  await page.goto('/console/workflows')
+  await expect(page.locator('.failure-list tbody tr')).toHaveCount(1)
+  await expect(page.locator('.failure-list tbody tr')).toContainText('other')
+  await expect(page.locator('.failure-list')).toContainText('Review inputRefs')
+})

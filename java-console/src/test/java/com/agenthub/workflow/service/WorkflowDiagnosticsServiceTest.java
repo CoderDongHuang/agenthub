@@ -30,4 +30,20 @@ class WorkflowDiagnosticsServiceTest {
         assertThrows(NoSuchElementException.class, () -> new WorkflowDiagnosticsService(jdbc).get(8, 9));
         verify(jdbc, times(1)).queryForList(anyString(), any(Object[].class));
     }
+
+    @Test void retrySuccessRemovesHistoricalFailureFromCurrentFailures() {
+        List<Map<String, Object>> runs = List.of(
+                Map.of("nodeId", "a", "status", "failed", "attempt", 1),
+                Map.of("nodeId", "b", "status", "failed", "attempt", 1),
+                Map.of("nodeId", "a", "status", "completed", "attempt", 2));
+        assertEquals(List.of(runs.get(1)), WorkflowDiagnosticsService.currentFailures(runs));
+    }
+
+    @Test void recommendationsStateEvidenceWithoutClaimingRootCause() {
+        Map<String, Object> run = WorkflowDiagnosticsService.normalize(Map.of("nodeId", "a", "status", "failed", "errorType", "TIMEOUT",
+                "executionId", 1, "attempt", 1, "timestamp", "2026-12-15T00:00:00Z"));
+        assertEquals("workflow.error.timeout", run.get("ruleId"));
+        assertTrue(run.get("suggestedAction").toString().contains("side effects"));
+        assertEquals("recorded_error_classification", ((Map<?, ?>) run.get("evidence")).get("basis"));
+    }
 }

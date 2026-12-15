@@ -13,7 +13,7 @@ interface FlowNode { id: NodeId; type: NodeType; title: string; detail: string; 
 interface FlowEdge { source: NodeId; target: NodeId; condition?: string }
 interface WorkflowResource { id: number; name: string; description: string; status: string; updated_at: string; config: { version?: number; nodes?: FlowNode[]; edges?: FlowEdge[] } }
 interface WorkflowExecution { id: number; status: string; started_at: string; result: { steps?: Array<{ nodeId: NodeId; status: string; errorType?: string }> } }
-interface NodeRun { nodeId: NodeId; agentId?: number; status: string; errorType?: string; timestamp?: string; attempt: number; missingFields: string[]; upstreamInputSource?: string }
+interface NodeRun { nodeId: NodeId; agentId?: number; status: string; errorType?: string; timestamp?: string; attempt: number; missingFields: string[]; upstreamInputSource?: string; ruleId?: string; suggestedAction?: string }
 
 const terminalExecutionStatuses = new Set(['completed', 'failed', 'cancelled', 'waiting_for_approval'])
 
@@ -42,7 +42,14 @@ const selected = computed(() => nodes.value.find(node => node.id === selectedId.
 const lastExecution = computed(() => executions.value[0])
 const displayedExecution = computed(() => executions.value.find(item => item.id === executionId.value))
 const nodeStates = computed(() => new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), step.status])))
-const failedNodes = computed(() => diagnostics.value.filter(run => run.status === 'failed'))
+const failedNodes = computed(() => {
+  const latest = new Map<string, NodeRun>()
+  for (const run of diagnostics.value) {
+    const key = String(run.nodeId)
+    if (!latest.has(key) || run.attempt >= latest.get(key)!.attempt) latest.set(key, run)
+  }
+  return [...latest.values()].filter(run => run.status === 'failed')
+})
 const edges = computed<FlowEdge[]>(() => workflow.value?.config.edges ?? nodes.value.slice(1).map((node, index) => ({ source: nodes.value[index]!.id, target: node.id })))
 const connectors = computed(() => edges.value.flatMap(edge => {
   const source = nodes.value.find(node => String(node.id) === String(edge.source))
@@ -243,7 +250,7 @@ onMounted(load)
       <h2>节点诊断</h2>
       <p v-if="diagnosticError" role="alert">{{ diagnosticError }}</p>
       <p v-else-if="!failedNodes.length">{{ executionId ? '当前没有失败节点记录' : '暂无执行记录' }}</p>
-      <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th></tr></thead><tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="selectedId = run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td></tr></tbody></table>
+      <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th><th>建议</th></tr></thead><tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="selectedId = run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td><td>{{ run.suggestedAction || '—' }}<small v-if="run.ruleId"> · {{ run.ruleId }}</small></td></tr></tbody></table>
     </section>
   </div>
 </template>

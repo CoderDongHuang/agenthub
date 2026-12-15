@@ -24,7 +24,7 @@ public class WorkflowDiagnosticsService {
         result.put("executionId", executionId);
         result.put("status", executions.getFirst().get("status"));
         result.put("nodeRuns", runs);
-        result.put("failures", runs.stream().filter(run -> "failed".equals(run.get("status"))).toList());
+        result.put("failures", currentFailures(runs));
         result.put("missingFields", runs.isEmpty() ? List.of("nodeRuns") : List.of());
         if (runs.isEmpty()) result.put("errorType", "UNKNOWN");
         return result;
@@ -39,6 +39,30 @@ public class WorkflowDiagnosticsService {
         if ("failed".equals(row.get("status")) && row.get("errorType") == null) missing.add("errorType");
         if (!missing.isEmpty()) result.put("errorType", "UNKNOWN");
         result.put("missingFields", missing);
+        if ("failed".equals(row.get("status"))) {
+            String type = String.valueOf(result.getOrDefault("errorType", "UNKNOWN"));
+            result.put("ruleId", "workflow.error." + type.toLowerCase(Locale.ROOT));
+            result.put("evidence", Map.of("errorType", type, "basis", "recorded_error_classification"));
+            result.put("suggestedAction", switch (type) {
+                case "TIMEOUT" -> "Check provider availability and time limits. Review side effects before retrying.";
+                case "DEPENDENCY_MISSING" -> "Check inputRefs, upstream outputs and branch conditions.";
+                case "VALIDATION_ERROR" -> "Check the node configuration and required output fields.";
+                case "POLICY_REJECTED" -> "Ask an administrator to review the applicable policy or permission.";
+                case "TOOL_ERROR" -> "Check tool availability and credentials. Confirm whether the external action completed before retrying.";
+                default -> "Inspect authorized runtime logs. Missing evidence cannot establish a root cause.";
+            });
+        }
         return result;
+    }
+
+    static List<Map<String, Object>> currentFailures(List<Map<String, Object>> runs) {
+        Map<Object, Map<String, Object>> latest = new LinkedHashMap<>();
+        for (Map<String, Object> run : runs) {
+            Map<String, Object> previous = latest.get(run.get("nodeId"));
+            int attempt = run.get("attempt") instanceof Number n ? n.intValue() : 0;
+            int priorAttempt = previous != null && previous.get("attempt") instanceof Number n ? n.intValue() : 0;
+            if (previous == null || attempt >= priorAttempt) latest.put(run.get("nodeId"), run);
+        }
+        return latest.values().stream().filter(run -> "failed".equals(run.get("status"))).toList();
     }
 }
