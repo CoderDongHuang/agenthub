@@ -94,6 +94,43 @@ test('three failures, unknown status and anomalous events remain distinct on mob
   await expect(page.locator('.flow-canvas')).toBeVisible()
 })
 
+test('nested failure opens the frozen graph with upstream paths and incomplete events', async ({page}) => {
+  await page.route('**/diagnostics', route=>route.fulfill({json:{code:200,data:{
+    graph:{nodes:[{id:'sub',type:'subflow',childGraph:{nodes:[{id:'sub/a',type:'entry'},{id:'sub/b',type:'agent'}],edges:[{source:'sub/a',target:'sub/b'}]}}],edges:[]},
+    nodeRuns:[{nodeId:'sub/b',attempt:1,status:'failed',errorType:'UNKNOWN'}],
+    events:[{id:1,eventType:'execution_error',missingFields:['timestamp']}],
+  }}}))
+  await page.goto('/console/workflows')
+  await expect(page.locator('.connector.upstream')).toHaveCount(1)
+  await expect(page.locator('.execution-timeline')).toContainText('缺失 timestamp')
+  await page.getByText('返回上层 · sub').click()
+  await page.getByText('查看历史子图').click()
+  await expect(page.locator('[data-node-id="sub/b"]')).toHaveClass(/failed/)
+})
+
+test('branch saves typed conditions and both destinations',async ({page})=>{
+  await page.goto('/console/workflows')
+  await page.getByText('编辑定义',{exact:true}).click()
+  await page.getByText('条件分支',{exact:true}).click()
+  await page.getByLabel('等于（JSON 值）').fill('true')
+  for (const title of ['yes','no']) {
+    await page.locator('.node-palette button').filter({hasText:'输出'}).click()
+    await page.getByLabel('节点名称').fill(title)
+  }
+  await page.locator('.flow-node-card.branch').click()
+  for (const [index,title] of ['yes','no'].entries()) {
+    await page.locator('.property-panel .el-select').nth(index+1).click()
+    const list = await page.locator('.property-panel [role=combobox][aria-expanded=true]').getAttribute('aria-controls')
+    await page.locator(`#${list}`).getByRole('option',{name:new RegExp('^'+title)}).click()
+    await page.keyboard.press('Escape')
+  }
+  const saved = page.waitForRequest(r=>r.method()==='PUT' && r.url().endsWith('/workflow/1'),{timeout:8000})
+  await page.getByText('保存草稿',{exact:true}).click()
+  const config = (await saved).postDataJSON().config
+  expect(config.nodes.find((n:any)=>n.type==='branch').condition.equals).toBe(true)
+  expect(config.edges.slice(-2).map((e:any)=>e.condition)).toEqual(['true','false'])
+})
+
 test('diagnostic errors remain visible', async ({ page }) => {
   await page.route('**/diagnostics', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
   await page.goto('/console/workflows')

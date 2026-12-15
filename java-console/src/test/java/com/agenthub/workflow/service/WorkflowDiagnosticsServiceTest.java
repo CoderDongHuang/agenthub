@@ -8,6 +8,21 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class WorkflowDiagnosticsServiceTest {
+    @Test void nestedProjectionScopesEdgesWithoutExposingConfiguration() {
+        var graph = WorkflowDiagnosticsService.snapshotGraph("""
+                {"nodes":[{"id":"sub","type":"subflow","subflowSnapshot":{"nodes":[{"id":"a","type":"entry"},
+                {"id":"b","type":"agent","prompt":"private","inputRefs":[{"fromNodeId":"a","outputKey":"message"}]}]}}]}
+                """);
+        assertTrue(graph.toString().contains("fromNodeId=sub/a"));
+        assertTrue(graph.toString().contains("target=sub/b"));
+        assertFalse(graph.toString().contains("private"));
+    }
+
+    @Test void incompleteFailureEventsIdentifyMissingFields() {
+        var event = WorkflowDiagnosticsService.normalizeEvent(Map.of("eventType", "execution_error", "errorType", "private"), "agent");
+        assertEquals("UNKNOWN", event.get("errorType"));
+        assertTrue(((List<?>) event.get("missingFields")).containsAll(List.of("nodeId","agentId","errorType","timestamp","sequence")));
+    }
     @Test void selectsSpecificRuleAndPrioritizesUncertainDispatch() {
         var row = new HashMap<String, Object>(Map.of("nodeId", "a", "nodeType", "agent", "agentId", 7,
                 "executionId", 1, "attempt", 1, "timestamp", "now", "status", "failed", "errorType", "TIMEOUT"));

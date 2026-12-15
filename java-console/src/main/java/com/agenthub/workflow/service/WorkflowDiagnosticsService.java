@@ -32,9 +32,13 @@ public class WorkflowDiagnosticsService {
         if (rows.isEmpty()) throw new NoSuchElementException("Execution not found");
         var runs = jdbc.queryForList("""
                 SELECT DISTINCT ON (node_id) node_id AS "nodeId",agent_id AS "agentId",recorded_at AS timestamp,status,attempt,
-                  CASE WHEN status='failed' THEN COALESCE(error_type,'UNKNOWN') END AS "errorType"
+                  execution_id AS "executionId",error_type AS "errorType"
                 FROM workflow_node_run WHERE execution_id=? ORDER BY node_id,attempt DESC
-                """, execution);
+                """, execution).stream().map(row -> {
+                    var safe = normalize(row);
+                    safe.keySet().retainAll(Set.of("nodeId","agentId","status","attempt","timestamp","errorType","missingFields"));
+                    return safe;
+                }).toList();
         return Map.of("executionId", execution, "status", rows.getFirst().get("status"), "summaryOnly", true,
                 "nodeRuns", runs, "failures", currentFailures(runs), "missingFields", runs.isEmpty() ? List.of("nodeRuns") : List.of());
     }
@@ -75,7 +79,8 @@ public class WorkflowDiagnosticsService {
         result.put("nodeRuns", runs);
         result.put("failures", currentFailures(runs));
         result.put("events", jdbc.queryForList("SELECT id,sequence,node_id AS \"nodeId\",event_type AS \"eventType\",created_at AS timestamp," +
-                "parent_event_id AS \"parentEventId\",causation_id AS \"causationId\" FROM workflow_execution_event WHERE execution_id=? ORDER BY sequence", executionId));
+                "payload->>'agentId' AS \"agentId\",payload->>'errorType' AS \"errorType\",parent_event_id AS \"parentEventId\",causation_id AS \"causationId\" FROM workflow_execution_event WHERE execution_id=? ORDER BY sequence", executionId)
+                .stream().map(row -> normalizeEvent(row, types.get(row.get("nodeId")))).toList());
         result.put("dependencies", jdbc.queryForList("SELECT from_node AS \"fromNodeId\",to_node AS \"toNodeId\",dependency_type AS type,input_ref::text AS \"inputRef\" " +
                 "FROM workflow_node_dependency WHERE execution_id=? ORDER BY id", executionId));
         result.put("missingFields", runs.isEmpty() ? List.of("nodeRuns") : List.of());
@@ -91,6 +96,25 @@ public class WorkflowDiagnosticsService {
         }
     }
 
+    private static final Set<String> ERRORS = Set.of("TIMEOUT", "TOOL_ERROR", "VALIDATION_ERROR", "DEPENDENCY_MISSING", "POLICY_REJECTED", "UNKNOWN");
+
+    static Map<String,Object> normalizeEvent(Map<String,Object> row, String nodeType) {
+        var event = new LinkedHashMap<>(row);
+        var missing = new ArrayList<String>();
+        for (String key : List.of("id", "sequence", "timestamp", "eventType")) {
+            if (row.get(key) == null || row.get(key).toString().isBlank()) missing.add(key);
+        }
+        if (!String.valueOf(row.get("agentId")).matches("[0-9]{1,19}")) event.remove("agentId");
+        if ("execution_error".equals(row.get("eventType"))) {
+            if (row.get("nodeId") == null || row.get("nodeId").toString().isBlank()) missing.add("nodeId");
+            if ((nodeType == null || "agent".equals(nodeType)) && !event.containsKey("agentId")) missing.add("agentId");
+            if (!ERRORS.contains(String.valueOf(row.get("errorType")))) missing.add("errorType");
+        } else event.remove("errorType");
+        if (!missing.isEmpty()) event.put("errorType", "UNKNOWN");
+        event.put("missingFields", missing);
+        return event;
+    }
+
     static Map<String, Object> normalize(Map<String, Object> row) {
         Map<String, Object> result = new LinkedHashMap<>(row);
         List<String> missing = new ArrayList<>();
@@ -98,7 +122,8 @@ public class WorkflowDiagnosticsService {
             if (row.get(key) == null || String.valueOf(row.get(key)).isBlank()) missing.add(key);
         }
         if ("agent".equals(row.get("nodeType")) && row.get("agentId") == null) missing.add("agentId");
-        if ("failed".equals(row.get("status")) && (row.get("errorType") == null || row.get("errorType").toString().isBlank())) missing.add("errorType");
+        if (missing.contains("status")) result.put("status", "UNKNOWN");
+        if ("failed".equals(row.get("status")) && !ERRORS.contains(String.valueOf(row.get("errorType")))) missing.add("errorType");
         if (!missing.isEmpty()) result.put("errorType", "UNKNOWN");
         result.put("missingFields", missing);
         boolean safe = "NONE".equals(row.get("sideEffect")) || "IDEMPOTENT".equals(row.get("sideEffect"));
@@ -124,20 +149,32 @@ public class WorkflowDiagnosticsService {
     static Map<String, Object> snapshotGraph(Object raw) {
         try {
             Map<String, Object> definition = MAPPER.readValue(String.valueOf(raw), new com.fasterxml.jackson.core.type.TypeReference<>() {});
-            WorkflowGraph graph = new WorkflowGraph(definition);
-            List<Map<String, Object>> nodes = graph.nodes.stream().map(node -> {
-                Map<String, Object> safe = new LinkedHashMap<>();
-                for (String key : List.of("id", "type", "title", "x", "y"))
-                    if (node.containsKey(key)) safe.put(key, node.get(key));
-                safe.put("inputRefs", WorkflowGraph.maps(node.get("inputRefs")).stream().map(ref ->
-                        Map.of("fromNodeId", ref.get("fromNodeId"), "outputKey", ref.get("outputKey"))).toList());
-                return safe;
-            }).toList();
-            return Map.of("nodes", nodes, "edges", graph.edges.stream().map(edge ->
-                    Map.of("source", edge.source(), "target", edge.target(), "condition", edge.condition())).toList(), "missingFields", List.of());
+            return projectGraph(definition, "", 0);
         } catch (Exception exception) {
             return Map.of("nodes", List.of(), "edges", List.of(), "missingFields", List.of("definitionSnapshot"));
         }
+    }
+
+    private static Map<String,Object> projectGraph(Map<String,Object> definition, String prefix, int depth) {
+        if (depth > 5) throw new IllegalArgumentException("Invalid subflow depth");
+        WorkflowGraph graph = new WorkflowGraph(definition);
+        List<Map<String,Object>> nodes = new ArrayList<>();
+        for (var node : graph.nodes) {
+            var safe = new LinkedHashMap<String,Object>();
+            String id = prefix + node.get("id");
+            safe.put("id", id);
+            for (String key : List.of("type", "title", "x", "y"))
+                if (node.get(key) instanceof String || node.get(key) instanceof Number) safe.put(key, node.get(key));
+            safe.put("inputRefs", WorkflowGraph.maps(node.get("inputRefs")).stream().map(ref ->
+                    Map.of("fromNodeId", prefix + ref.get("fromNodeId"), "outputKey", String.valueOf(ref.get("outputKey")))).toList());
+            if ("subflow".equals(node.get("type"))) {
+                try { safe.put("childGraph", projectGraph(WorkflowGraph.map(node.get("subflowSnapshot")), id + "/", depth + 1)); }
+                catch (IllegalArgumentException ex) { safe.put("missingFields", List.of("subflowSnapshot")); }
+            }
+            nodes.add(safe);
+        }
+        return Map.of("nodes", nodes, "edges", graph.edges.stream().map(edge -> Map.of("source", prefix + edge.source(),
+                "target", prefix + edge.target(), "condition", edge.condition())).toList(), "missingFields", List.of());
     }
 
     static List<Map<String, Object>> currentFailures(List<Map<String, Object>> runs) {
