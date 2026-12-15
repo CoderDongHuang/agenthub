@@ -29,7 +29,7 @@ from agent_runtime.core.llm_client import get_provider_status
 from agent_runtime.core.tool_executor import ToolExecutor
 from agent_runtime.core.performance import runtime_metrics
 from agent_runtime.grpc_client.client import get_grpc_client
-from agent_runtime.grpc_client.server import GrpcServer, get_engine, get_tool_executor
+from agent_runtime.grpc_client.server import GRPC_LISTEN_PORT, GrpcServer, get_engine, get_tool_executor
 from agent_runtime.rag.chunker import DocumentChunker
 from agent_runtime.mcp.protocol import McpProtocolServer
 from agent_runtime.channels.dingtalk_stream import create_dingtalk_stream_client
@@ -262,7 +262,7 @@ async def runtime_capabilities(request: Request):
         "service": "python-runtime",
         "version": app.version,
         "uptime_seconds": int(time.monotonic() - STARTED_AT),
-        "grpc_port": 9091,
+        "grpc_port": GRPC_LISTEN_PORT,
         "models": model_status,
         "tools": {
             "count": len(tools),
