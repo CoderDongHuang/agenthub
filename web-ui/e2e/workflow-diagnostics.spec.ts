@@ -14,7 +14,7 @@ test.beforeEach(async ({ page }) => {
     if (path === '/api/auth/me') data = { userId: 1, username: 'test', displayName: 'Test', roles: ['admin'] }
     if (path === '/api/workspace/workflow') data = [{ id: 1, name: '工单整理', status: 'draft', config: { nodes, edges: [{ source: 'first', target: 'later' }, { source: 'first', target: 'other' }] } }]
     if (path.endsWith('/executions')) data = [{ id: 9, status: 'failed', result: { steps: [{ nodeId: 'first', status: 'completed' }, { nodeId: 'later', status: 'failed' }, { nodeId: 'other', status: 'failed' }] } }]
-    if (path.endsWith('/diagnostics')) data = { nodeRuns: ['later', 'other'].map((nodeId, index) => ({ nodeId, agentId: index + 1, status: 'failed', errorType: 'TIMEOUT', attempt: 1, timestamp: '2026-12-15T00:00:00Z', missingFields: [] })) }
+    if (path.endsWith('/diagnostics')) data = { graph: { nodes, edges: [{ source: 'first', target: 'later' }, { source: 'first', target: 'other' }] }, events: [{ id: 1, sequence: 1, eventType: 'queued', timestamp: '2026-12-15T00:00:00Z' }], nodeRuns: ['later', 'other'].map((nodeId, index) => ({ nodeId, agentId: index + 1, status: 'failed', errorType: 'TIMEOUT', attempt: 1, timestamp: '2026-12-15T00:00:00Z', missingFields: [] })) }
     await route.fulfill({ json: { code: 200, data } })
   })
 })
@@ -50,6 +50,7 @@ test('a failed save prevents workflow execution', async ({ page }) => {
   })
   await page.goto('/console/workflows')
   await expect(page.locator('[data-node-id="first"]')).toBeVisible()
+  await page.getByRole('button', { name: '编辑定义', exact: true }).click()
   await page.getByRole('button', { name: '运行流程', exact: true }).click()
   await expect(page.getByText('invalid graph', { exact: true })).toBeVisible()
   expect(runs).toBe(0)
@@ -72,4 +73,30 @@ test('the reproducible workflow tutorial is served from the docs page', async ({
   await expect(page.getByRole('heading', { name: '完成一次成功交接', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: '安全故障演练', exact: true })).toBeVisible()
   await expect(page.getByText('diagnostics.failure-injection.enabled=true', { exact: false }).first()).toBeVisible()
+})
+
+test('historical graph stays read-only and shows dependencies, impact and ordered events', async ({ page }) => {
+  await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: {
+    graph: { nodes: [
+      { id: 'historic', type: 'agent', title: '历史 Agent', x: 40, y: 80 },
+      { id: 'downstream', type: 'output', title: '受影响输出', x: 300, y: 80, inputRefs: [{ fromNodeId: 'historic', outputKey: 'result' }] },
+    ], edges: [] },
+    nodeRuns: [{ nodeId: 'historic', agentId: 1, agentVersion: 3, model: 'frozen-model', traceId: 'trace-linked', status: 'failed', attempt: 1, errorType: 'TIMEOUT', missingFields: [] }],
+    events: [{ id: 10, sequence: 1, eventType: 'node_started', nodeId: 'historic', timestamp: '2026-12-15T00:00:00Z' },
+      { id: 11, sequence: 2, eventType: 'execution_error', nodeId: 'historic', parentEventId: 10, causationId: 10, timestamp: '2026-12-15T00:00:01Z' }],
+  } } }))
+  await page.goto('/console/workflows')
+  await expect(page.locator('[data-node-id="historic"]')).toHaveClass(/failed/)
+  await expect(page.locator('[data-node-id="downstream"]')).toHaveClass(/affected/)
+  await expect(page.locator('[data-node-id="first"]')).toHaveCount(0)
+  await expect(page.locator('.connector.input')).toHaveCount(1)
+  await expect(page.locator('.execution-timeline li')).toHaveCount(2)
+  await expect(page.locator('.execution-timeline li').last()).toContainText('来源事件 10')
+  await page.locator('[data-node-id="historic"]').click()
+  await expect(page.locator('.property-panel input').first()).toBeDisabled()
+  await expect(page.locator('.trace-identity')).toContainText('frozen-model')
+  await expect(page.getByRole('button', { name: '保存草稿', exact: true })).toBeDisabled()
+  await page.getByRole('button', { name: '编辑定义', exact: true }).click()
+  await expect(page.locator('[data-node-id="first"]')).toBeVisible()
+  await expect(page.locator('[data-node-id="historic"]')).toHaveCount(0)
 })

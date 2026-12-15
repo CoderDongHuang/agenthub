@@ -24,6 +24,14 @@ class WorkflowDiagnosticsServiceTest {
         assertTrue(((List<?>) result.get("missingFields")).containsAll(List.of("executionId", "attempt", "timestamp", "errorType")));
     }
 
+    @Test void snapshotGraphContainsOnlyDisplayFieldsAndNeverAgentConfiguration() {
+        var graph = WorkflowDiagnosticsService.snapshotGraph("{\"nodes\":[{\"id\":\"old\",\"type\":\"agent\",\"prompt\":\"private\",\"agentSnapshot\":{\"config\":{\"systemPrompt\":\"secret\"}}}]}");
+        assertTrue(graph.toString().contains("old"));
+        assertFalse(graph.toString().contains("private"));
+        assertFalse(graph.toString().contains("secret"));
+        assertEquals(List.of("definitionSnapshot"), WorkflowDiagnosticsService.snapshotGraph(null).get("missingFields"));
+    }
+
     @Test void crossTenantExecutionIsNotVisible() {
         JdbcTemplate jdbc = mock(JdbcTemplate.class);
         when(jdbc.queryForList(anyString(), any(Object[].class))).thenReturn(List.of());

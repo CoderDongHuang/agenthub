@@ -10,10 +10,11 @@ const { locale } = useI18n()
 type NodeType = 'entry' | 'agent' | 'approval' | 'tool' | 'output' | 'branch' | 'subflow'
 type NodeId = string | number
 interface FlowNode { id: NodeId; type: NodeType; title: string; detail: string; x: number; y: number; agentId?: number; prompt?: string; toolName?: string; inputRefs?: Array<{ fromNodeId: NodeId; outputKey: string }> }
-interface FlowEdge { source: NodeId; target: NodeId; condition?: string }
+interface FlowEdge { source: NodeId; target: NodeId; condition?: string; kind?: 'control' | 'input' }
 interface WorkflowResource { id: number; name: string; description: string; status: string; updated_at: string; config: { version?: number; nodes?: FlowNode[]; edges?: FlowEdge[] } }
 interface WorkflowExecution { id: number; status: string; started_at: string; result: { steps?: Array<{ nodeId: NodeId; status: string; errorType?: string }> } }
-interface NodeRun { nodeId: NodeId; agentId?: number; status: string; errorType?: string; timestamp?: string; attempt: number; missingFields: string[]; upstreamInputSource?: string; ruleId?: string; suggestedAction?: string }
+interface NodeRun { nodeId: NodeId; agentId?: number; status: string; errorType?: string; timestamp?: string; attempt: number; missingFields: string[]; upstreamInputSource?: string; ruleId?: string; suggestedAction?: string; traceId?: string; agentVersion?: number; model?: string }
+interface WorkflowEvent { id: number; sequence: number; nodeId?: NodeId; eventType: string; timestamp: string; parentEventId?: number; causationId?: number }
 
 const terminalExecutionStatuses = new Set(['completed', 'failed', 'cancelled', 'waiting_for_approval'])
 
@@ -31,6 +32,8 @@ const resources = ref<WorkflowResource[]>([])
 const executionId = ref<number>()
 const diagnostics = ref<NodeRun[]>([])
 const diagnosticError = ref('')
+const executionGraph = ref<{ nodes: FlowNode[]; edges: FlowEdge[]; missingFields?: string[] }>()
+const events = ref<WorkflowEvent[]>([])
 const message = ref('请整理这条客户请求并给出处理建议。')
 const executions = ref<WorkflowExecution[]>([])
 const nodes = ref<FlowNode[]>([])
@@ -38,22 +41,46 @@ const selectedId = ref<NodeId>(1)
 const loading = ref(false)
 const saving = ref(false)
 const running = ref(false)
-const selected = computed(() => nodes.value.find(node => node.id === selectedId.value) || nodes.value[0] || defaultNodes[0])
+const canvasNodes = computed(() => executionId.value ? executionGraph.value?.nodes || [] : nodes.value)
+const selected = computed(() => canvasNodes.value.find(node => node.id === selectedId.value) || canvasNodes.value[0] || defaultNodes[0])
 const lastExecution = computed(() => executions.value[0])
 const displayedExecution = computed(() => executions.value.find(item => item.id === executionId.value))
-const nodeStates = computed(() => new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), step.status])))
-const failedNodes = computed(() => {
+const latestRuns = computed(() => {
   const latest = new Map<string, NodeRun>()
   for (const run of diagnostics.value) {
     const key = String(run.nodeId)
     if (!latest.has(key) || run.attempt >= latest.get(key)!.attempt) latest.set(key, run)
   }
-  return [...latest.values()].filter(run => run.status === 'failed')
+  return latest
 })
-const edges = computed<FlowEdge[]>(() => workflow.value?.config.edges ?? nodes.value.slice(1).map((node, index) => ({ source: nodes.value[index]!.id, target: node.id })))
+const failedNodes = computed(() => [...latestRuns.value.values()].filter(run => run.status === 'failed'))
+const nodeStates = computed(() => {
+  const states = new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), step.status]))
+  latestRuns.value.forEach((run, id) => states.set(id, run.status))
+  return states
+})
+const edges = computed<FlowEdge[]>(() => {
+  const control = executionId.value ? executionGraph.value?.edges || [] : workflow.value?.config.edges ?? nodes.value.slice(1).map((node, index) => ({ source: nodes.value[index]!.id, target: node.id }))
+  const inputs = canvasNodes.value.flatMap(node => (node.inputRefs || []).map(ref => ({ source: ref.fromNodeId, target: node.id, kind: 'input' as const })))
+  return [...control.map(edge => ({ ...edge, kind: 'control' as const })), ...inputs]
+})
+const affectedNodes = computed(() => {
+  const affected = new Set(failedNodes.value.map(run => String(run.nodeId)))
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const edge of edges.value) {
+      if (affected.has(String(edge.source)) && !affected.has(String(edge.target))) {
+        affected.add(String(edge.target))
+        changed = true
+      }
+    }
+  }
+  return affected
+})
 const connectors = computed(() => edges.value.flatMap(edge => {
-  const source = nodes.value.find(node => String(node.id) === String(edge.source))
-  const target = nodes.value.find(node => String(node.id) === String(edge.target))
+  const source = canvasNodes.value.find(node => String(node.id) === String(edge.source))
+  const target = canvasNodes.value.find(node => String(node.id) === String(edge.target))
   if (!source || !target) return []
   const x = source.x + 174, y = source.y + 42, dx = target.x - x, dy = target.y + 42 - y
   return [{ ...edge, style: { left: x + 'px', top: y + 'px', width: Math.hypot(dx, dy) + 'px', transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)' } }]
@@ -89,19 +116,34 @@ async function selectWorkflow(id: number) {
   executions.value = []
   executionId.value = undefined
   diagnostics.value = []
+  executionGraph.value = undefined
+  events.value = []
   await loadExecutions()
 }
 
 async function loadDiagnostics() {
   diagnostics.value = []
+  executionGraph.value = undefined
+  events.value = []
   diagnosticError.value = ''
   if (!executionId.value) return
   try {
     const response = await api.get('/workspace/workflow/executions/' + executionId.value + '/diagnostics') as any
     if (response.code !== 200) throw new Error(response.message)
     diagnostics.value = response.data.nodeRuns
+    executionGraph.value = response.data.graph
+    events.value = response.data.events || []
     if (response.data.missingFields?.length) diagnosticError.value = 'UNKNOWN · 缺失 ' + response.data.missingFields.join(', ')
   } catch { diagnosticError.value = '诊断数据读取失败，请稍后重试' }
+}
+
+function editDefinition() {
+  executionId.value = undefined
+  executionGraph.value = undefined
+  diagnostics.value = []
+  events.value = []
+  diagnosticError.value = ''
+  selectedId.value = nodes.value[0]?.id || 1
 }
 
 async function load() {
@@ -201,13 +243,13 @@ onMounted(load)
   <div class="console-page workflow-page" v-loading="loading">
     <div class="console-page-head">
       <div class="console-page-head__copy"><span>多 Agent 协作</span><h1>流程编排</h1><p>把 Agent、工具、判断与人工审批组成一条可观察、可复用的业务流程。</p></div>
-      <div class="console-page-actions"><button class="console-secondary" @click="createWorkflow"><el-icon><Plus /></el-icon> 新建流程</button><button class="console-secondary" :disabled="saving || !workflow" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || !workflow" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
+      <div class="console-page-actions"><button class="console-secondary" @click="createWorkflow"><el-icon><Plus /></el-icon> 新建流程</button><button class="console-secondary" :disabled="saving || !workflow || Boolean(executionId)" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || !workflow || Boolean(executionId)" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
     </div>
 
     <section class="workflow-summary">
-      <div><span class="summary-icon sage"><el-icon><Connection /></el-icon></span><strong>{{ workflow?.name || '流程编排' }}</strong><small>{{ nodes.length }} {{ locale === 'en-US' ? 'nodes' : '个节点' }} · 配置持久化到工作区</small></div>
+      <div><span class="summary-icon sage"><el-icon><Connection /></el-icon></span><strong>{{ workflow?.name || '流程编排' }}</strong><small>{{ canvasNodes.length }} {{ locale === 'en-US' ? 'nodes' : '个节点' }} · 配置持久化到工作区</small></div>
       <div><span>失败节点</span><strong>{{ failedNodes.length }}</strong><small>{{ diagnosticError || '当前运行诊断' }}</small></div>
-      <div><span>审批节点</span><strong>{{ nodes.filter(node => node.type === 'approval').length }}</strong><small>执行到审批节点时暂停</small></div>
+      <div><span>审批节点</span><strong>{{ canvasNodes.filter(node => node.type === 'approval').length }}</strong><small>执行到审批节点时暂停</small></div>
       <div><span>最近执行</span><strong>{{ lastExecution?.status || '暂无' }}</strong><small>{{ lastExecution?.started_at || '尚未产生执行记录' }}</small></div>
     </section>
 
@@ -218,7 +260,7 @@ onMounted(load)
     </section>
 
     <div class="studio-shell">
-      <aside class="node-palette">
+      <aside class="node-palette" :inert="Boolean(executionId)">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
         <button @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
         <button @click="addNode('agent', '处理请求', 'Agent')"><el-icon><SetUp /></el-icon><span><strong>Agent</strong><small>处理业务输入</small></span><el-icon><Plus /></el-icon></button>
@@ -226,23 +268,31 @@ onMounted(load)
       </aside>
 
       <section class="flow-canvas">
-        <div class="canvas-toolbar"><span>{{ workflow?.name || '流程' }} / {{ workflow?.status || 'draft' }}</span><b><i /> 更改后需保存</b></div>
+        <div class="canvas-toolbar"><span>{{ workflow?.name || '流程' }} / {{ workflow?.status || 'draft' }}</span><button v-if="executionId" class="console-secondary" @click="editDefinition">编辑定义</button><b v-else>草稿</b></div>
         <div class="canvas-grid">
-          <span v-for="(edge, index) in connectors" :key="index" class="connector" :style="edge.style" :data-source="edge.source" :data-target="edge.target"><small>{{ edge.condition }}</small></span>
-          <button v-for="node in nodes" :key="node.id" :data-node-id="node.id" :class="['flow-node-card', node.type, nodeStates.get(String(node.id)), { selected: selectedId === node.id }]" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @click="selectedId = node.id">
+          <p v-if="executionId && !canvasNodes.length" class="snapshot-warning">{{ diagnosticError || 'UNKNOWN · 缺少当次执行的定义快照' }}</p>
+          <span v-for="(edge, index) in connectors" :key="index" class="connector" :class="[edge.kind, { affected: affectedNodes.has(String(edge.source)) }]" :style="edge.style" :data-source="edge.source" :data-target="edge.target"><small>{{ edge.condition }}</small></span>
+          <button v-for="node in canvasNodes" :key="node.id" :data-node-id="node.id" :class="['flow-node-card', node.type, nodeStates.get(String(node.id)), { selected: selectedId === node.id, affected: affectedNodes.has(String(node.id)) }]" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @click="selectedId = node.id">
             <span>{{ typeLabel[node.type] }}</span><strong>{{ node.title }}</strong><small>{{ node.detail }}</small><i />
           </button>
         </div>
       </section>
 
-      <aside v-if="nodes.length" class="property-panel">
+      <aside v-if="canvasNodes.length" class="property-panel">
         <div class="studio-title"><span>节点设置</span><small>#{{ selected.id }}</small></div>
+        <fieldset :disabled="Boolean(executionId)">
         <label><span>节点名称</span><input v-model="selected.title" /></label>
         <label><span>说明</span><textarea v-model="selected.detail" rows="3" /></label>
         <label v-if="selected.type === 'agent'"><span>Agent ID</span><input v-model.number="selected.agentId" type="number" min="1" /></label>
         <label v-if="selected.type === 'agent'"><span>处理要求</span><textarea v-model="selected.prompt" rows="3" /></label>
         <label v-if="selected.type === 'tool'"><span>工具名称</span><input v-model="selected.toolName" /></label>
         <label><span>输入引用</span><textarea :key="String(selected.id)" :value="JSON.stringify(selected.inputRefs || [], null, 2)" rows="5" @change="updateInputRefs" /></label>
+        </fieldset>
+        <dl v-if="latestRuns.get(String(selected.id))" class="trace-identity">
+          <dt>版本</dt><dd>{{ latestRuns.get(String(selected.id))?.agentVersion ?? 'UNKNOWN' }}</dd>
+          <dt>模型</dt><dd>{{ latestRuns.get(String(selected.id))?.model || 'UNKNOWN' }}</dd>
+          <dt>Trace</dt><dd>{{ latestRuns.get(String(selected.id))?.traceId || 'UNKNOWN' }}</dd>
+        </dl>
         <div v-for="run in diagnostics.filter(item => String(item.nodeId) === String(selected.id))" :key="run.attempt" class="node-diagnosis"><strong>{{ run.status }}</strong><p>{{ run.errorType || '—' }} · Agent {{ run.agentId ?? '—' }}</p><small>{{ run.timestamp }} · {{ run.attempt }}</small><p v-if="run.missingFields.length">UNKNOWN · {{ run.missingFields.join(', ') }}</p><p v-if="run.upstreamInputSource">{{ run.upstreamInputSource }}</p></div>
       </aside>
     </div>
@@ -251,6 +301,11 @@ onMounted(load)
       <p v-if="diagnosticError" role="alert">{{ diagnosticError }}</p>
       <p v-else-if="!failedNodes.length">{{ executionId ? '当前没有失败节点记录' : '暂无执行记录' }}</p>
       <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th><th>建议</th></tr></thead><tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="selectedId = run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td><td>{{ run.suggestedAction || '—' }}<small v-if="run.ruleId"> · {{ run.ruleId }}</small></td></tr></tbody></table>
+    </section>
+    <section v-if="executionId" class="execution-timeline" aria-label="执行时间线">
+      <h2>执行时间线</h2>
+      <p v-if="!events.length">UNKNOWN · 暂无事件记录</p>
+      <ol v-else><li v-for="event in events" :key="event.id" :data-sequence="event.sequence"><strong>#{{ event.sequence }} · {{ event.eventType }}</strong><span>{{ event.nodeId || '流程' }} · {{ event.timestamp }}</span><small v-if="event.parentEventId || event.causationId">父事件 {{ event.parentEventId || '—' }} · 来源事件 {{ event.causationId || '—' }}</small></li></ol>
     </section>
   </div>
 </template>
@@ -300,6 +355,18 @@ onMounted(load)
 .flow-node-card.failed { border-color: #b83c3c; }
 .flow-node-card.failed > i { background: #b83c3c; }
 .flow-node-card.skipped { opacity: .6; }
+.flow-node-card.affected:not(.failed) { border-style: dashed; border-color: #b28226; }
+.connector.input { background: repeating-linear-gradient(to right, #4182a7 0 5px, transparent 5px 9px); }
+.connector.affected { background-color: #b83c3c; }
+.property-panel fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.trace-identity dd { margin: 0 0 8px; overflow-wrap: anywhere; font-size: 12px; }
+.trace-identity dt { font-size: 12px; color: var(--console-muted); }
+.snapshot-warning { margin: 24px; }
+.execution-timeline { margin-top: 20px; border-top: 1px solid var(--console-line); padding-top: 16px; }
+.execution-timeline h2 { font-size: 18px; }
+.execution-timeline ol { padding-left: 24px; }
+.execution-timeline li { padding: 8px 0; overflow-wrap: anywhere; }
+.execution-timeline span, .execution-timeline small { display: block; font-size: 12px; color: var(--console-muted); }
 .flow-node-card.waiting_for_approval > i { background: #a76b14; }
 .execution-controls { display: flex; gap: 12px; margin-top: 16px; }
 .execution-controls > * { min-width: 180px; flex: 1; }
