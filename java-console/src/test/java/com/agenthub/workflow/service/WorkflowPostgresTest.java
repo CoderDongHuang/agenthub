@@ -64,8 +64,16 @@ class WorkflowPostgresTest {
             reset(injection);
             Map<String, Object> failing = Map.of("nodes", List.of(Map.of("id", "a", "type", "unsupported", "agentId", 1), Map.of("id", "b", "type", "unsupported", "agentId", 2), Map.of("id", "c", "type", "unsupported", "agentId", 3)), "edges", List.of());
             jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(failing), workflow);
+            var concurrentNodes = new java.util.concurrent.CountDownLatch(3);
+            doAnswer(invocation -> {
+                concurrentNodes.countDown();
+                if (!concurrentNodes.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    throw new AssertionError("Independent nodes did not run concurrently");
+                throw new IllegalArgumentException("Injected parallel failure");
+            }).when(injection).check(anyString());
             long failed = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "failure").get("executionId")).longValue();
             service.processQueuedExecutions();
+            reset(injection);
             WorkflowDiagnosticsService diagnostics = new WorkflowDiagnosticsService(jdbc);
             Map<String, Object> report = diagnostics.get(7, failed);
             assertEquals("failed", report.get("status"));

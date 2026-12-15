@@ -252,15 +252,25 @@ public class WorkflowAutomationService {
         for (Map<String, Object> prior : steps) {
             if ("completed".equals(prior.get("status"))) outputs.put(text(prior.get("nodeId")), outputMap(prior.get("output")));
         }
-        int index = 0;
         boolean failedRun = false;
-        for (; index < nodes.size(); index++) {
+        Set<String> settled = new HashSet<>();
+        try (var pool = java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, nodes.size()))) {
+        while (settled.size() < nodes.size()) {
             if (jdbc.update("UPDATE workspace_execution SET lease_expires_at=NOW()+INTERVAL '10 minutes' " +
                     "WHERE id=? AND worker_id=? AND status='running'", executionId, workerId) == 0) return;
+            List<Integer> ready = new ArrayList<>();
+            for (int i = 0; i < nodes.size(); i++) {
+                String id = text(nodes.get(i).get("id"));
+                if (!settled.contains(id) && settled.containsAll(graph.dependencies(id))) ready.add(i);
+            }
+            if (ready.isEmpty()) throw new IllegalStateException("Workflow scheduler cannot advance");
+            List<java.util.concurrent.Future<NodeResult>> futures = new ArrayList<>();
+            boolean waitingApproval = false;
+            for (int index : ready) {
             Map<String, Object> node = nodes.get(index);
             String nodeId = text(node.getOrDefault("id", index + 1));
             String type = text(node.getOrDefault("type", "unknown"));
-            if (outputs.containsKey(nodeId)) continue;
+            if (outputs.containsKey(nodeId)) { settled.add(nodeId); continue; }
             List<Map<String, Object>> saved = jdbc.queryForList(
                     "SELECT artifact::text AS artifact FROM workflow_node_run WHERE execution_id=? AND node_id=? " +
                             "AND status='completed' AND artifact IS NOT NULL ORDER BY attempt DESC LIMIT 1",
@@ -275,6 +285,7 @@ public class WorkflowAutomationService {
                 if (completionEvents != null && completionEvents == 0)
                     event(executionId, nodeId, "node_completed", Map.of("recovered", true));
                 persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
+                settled.add(nodeId);
                 continue;
             }
             if (!graph.active(nodeId, outputs)) {
@@ -282,16 +293,51 @@ public class WorkflowAutomationService {
                 replaceStep(steps, index, skipped);
                 recordNode(executionId, node, execution, "skipped", null);
                 persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
+                settled.add(nodeId);
                 continue;
             }
             if ("approval".equals(type) && !approved(executionId, nodeId)) {
                 Map<String, Object> waiting = step(node, index, "waiting_for_approval", Map.of());
                 replaceStep(steps, index, waiting);
                 recordNode(executionId, node, execution, "waiting_for_approval", null);
-                persistResult(executionId, workerId, index, "waiting_for_approval", execution, steps, null);
                 event(executionId, nodeId, "waiting_for_approval", waiting);
+                waitingApproval = true;
+                continue;
+            }
+            Map<String, Map<String, Object>> available = new LinkedHashMap<>(outputs);
+            int order = index;
+            futures.add(pool.submit(() -> runNode(executionId, tenantId, execution, input, graph, node, order, available)));
+            }
+            for (var future : futures) {
+                NodeResult nodeResult;
+                try { nodeResult = future.get(); }
+                catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); throw new IllegalStateException("Workflow interrupted", interrupted); }
+                catch (java.util.concurrent.ExecutionException failure) { throw new IllegalStateException("Node worker failed", failure.getCause()); }
+                replaceStep(steps, nodeResult.index(), nodeResult.step());
+                settled.add(nodeResult.nodeId());
+                if (nodeResult.failed()) failedRun = true;
+                else outputs.put(nodeResult.nodeId(), outputMap(nodeResult.output()));
+                persistResult(executionId, workerId, settled.size(), "running", execution, steps, null);
+            }
+            if (waitingApproval) {
+                persistResult(executionId, workerId, settled.size(), "waiting_for_approval", execution, steps, null);
                 return;
             }
+        }
+        }
+        String finalStatus = failedRun ? "failed" : "completed";
+        persistResult(executionId, workerId, nodes.size(), finalStatus, execution, steps,
+                failedRun ? "One or more nodes failed. See node diagnostics." : null);
+        event(executionId, "", finalStatus, Map.of("stepCount", nodes.size()));
+    }
+
+    private record NodeResult(int index, String nodeId, Map<String, Object> step, Object output, boolean failed) {}
+
+    private NodeResult runNode(Long executionId, long tenantId, Map<String, Object> execution,
+                               Map<String, Object> input, WorkflowGraph graph, Map<String, Object> node,
+                               int index, Map<String, Map<String, Object>> outputs) {
+            String nodeId = text(node.get("id"));
+            String type = text(node.getOrDefault("type", "unknown"));
             event(executionId, nodeId, "node_started", Map.of("type", type, "order", index + 1));
             Object output;
             try {
@@ -309,23 +355,13 @@ public class WorkflowAutomationService {
                 failed.put("timestamp", java.time.Instant.now().toString());
                 failed.put("attempt", execution.get("attempt_count"));
                 failed.put("upstreamInputSource", node.getOrDefault("inputRefs", List.of()));
-                replaceStep(steps, index, failed);
                 recordNode(executionId, node, execution, "failed", errorType);
                 event(executionId, nodeId, "execution_error", failed);
-                failedRun = true;
-                persistResult(executionId, workerId, index, "running", execution, steps, "Node " + nodeId + " failed: " + errorType);
-                continue;
+                return new NodeResult(index, nodeId, failed, null, true);
             }
-            outputs.put(nodeId, outputMap(output));
             Map<String, Object> completed = step(node, index, "completed", output);
-            replaceStep(steps, index, completed);
             event(executionId, nodeId, "node_completed", completed);
-            persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
-        }
-        String finalStatus = failedRun ? "failed" : "completed";
-        persistResult(executionId, workerId, nodes.size(), finalStatus, execution, steps,
-                failedRun ? "One or more nodes failed. See node diagnostics." : null);
-        event(executionId, "", finalStatus, Map.of("stepCount", nodes.size()));
+            return new NodeResult(index, nodeId, completed, output, false);
     }
 
     private Object executeNode(Long executionId, long tenantId, Map<String, Object> execution,

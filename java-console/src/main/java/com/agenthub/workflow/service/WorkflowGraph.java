@@ -75,6 +75,14 @@ final class WorkflowGraph {
         });
     }
 
+    Set<String> dependencies(String nodeId) {
+        Set<String> result = new LinkedHashSet<>();
+        edges.stream().filter(edge -> edge.target().equals(nodeId)).forEach(edge -> result.add(edge.source()));
+        nodes.stream().filter(node -> id(node.get("id")).equals(nodeId)).findFirst().ifPresent(node ->
+                maps(node.get("inputRefs")).forEach(ref -> result.add(id(ref.get("fromNodeId")))));
+        return result;
+    }
+
     Map<String, Object> input(Map<String, Object> node, Map<String, Object> original,
                               Map<String, Map<String, Object>> completed) {
         List<Map<String, Object>> refs = maps(node.get("inputRefs"));
