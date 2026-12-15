@@ -104,7 +104,7 @@ mvn spring-boot:run -Dspring-boot.run.profiles=test -Dspring-boot.run.arguments=
 
 ## 多节点失败回归
 
-WorkflowPostgresTest 创建隔离 schema，应用全部 26 个 Flyway 迁移，验证成功交接、三个独立节点顺序失败、递归快照、Trace 关联、子流程产物恢复、副作用策略和租户隔离，最终删除 schema。另有 24 次并发事件写入验证连续唯一序号，这项检查不代表节点并行执行。测试模拟运行时，不调用付费模型。
+WorkflowPostgresTest 创建隔离 schema，应用全部 Flyway 迁移，验证成功交接、递归快照、Trace 关联、子流程产物恢复、副作用策略和租户隔离，最终删除 schema。顶层与嵌套节点分别使用三方同步屏障验证并行失败，嵌套用例绑定已发布 Agent，在外部调用前注入失败。另有 24 次并发事件写入验证连续唯一序号。测试不调用付费模型。
 
 在独立的 pgvector PostgreSQL 测试数据库上运行，账号需要创建和删除 schema 的权限。
 
@@ -149,16 +149,17 @@ API 为 POST /api/workspace/workflow/executions/{executionId}/transition，沿�
 
 节点运行记录保存 Agent/版本/模型、Trace ID、副作用声明和上游来源。每次事件有独立 sequence、parentEventId 和 causationId，完整控制和输入依赖另行保存。sequence 表示展示顺序，单个 causationId 只标识直接关联事件，完整依赖需要结合依赖记录判断。
 
-Trace 默认不保存输入输出全文，旧 span 的原文也不会由详情接口返回。工具日志不记录完整参数和异常消息。当前尚未开放显式授权的内容采集模式，也未证明审计、会话及其他产品模块均完成敏感数据治理。
+Trace 默认不保存输入输出全文。登录用户通过 PUT `/api/product/traces/consent/{agentId}?enabled=true` 授权本租户、本人、本 Agent 接下来一小时的请求与响应摘要，按规则遮盖常见敏感信息后最多保留 160 个字符。本人或租户管理员可通过 GET `/api/product/traces/{traceId}/excerpt` 读取。授权、读取及撤销均审计。传 enabled=false 立即删除对应摘要；到期即禁止访问，定时任务每五分钟清理。授权不覆盖工具参数、会话存储、其他审计记录和工作流恢复产物。脱敏规则无法识别所有商业机密，请勿提交敏感原文。
 
-工作流 Agent Trace 记录总体耗时、工具调用和首个 TEXT 响应延迟，后者不是供应商原生首 token 指标。当前工作流 token/cost 的 0 为未采集占位，不能用于计费或断言调用免费。模型内部重试、取消及 provider error 尚未完整贯通。
+工作流首个 TEXT 响应延迟不是供应商原生首 token 指标。usage_source 为 provider、partial 或 unknown，部分用量不计算成本。Python 环境变量 `AGENTHUB_USD_PER_MILLION` 示例：`{"example-model":{"input":1,"output":2}}`，数值仅演示每百万 token 美元单价。cost_source 为 estimated_usd 时是估算而非账单，缺价返回未知。模型仅对 429 最多追加两次尝试；终态元数据记录重试数、错误类别及显式取消，断开连接未收到终态时不能推断已取消。
 
-工具开发者通过 AgentTool.side_effect 或 @tool(side_effect=...) 声明 NONE、IDEMPOTENT、NON_IDEMPOTENT。Python 同步到 Java 注册表，入队时冻结为节点诊断字段，调用者在流程定义中伪造的声明会被覆盖。未注册、Agent、子流程和未声明工具按 NON_IDEMPOTENT 处理，计算器和日期工具声明 NONE。当前三种声明均不会触发自动失败重试。
+工具开发者通过 AgentTool.side_effect 或 @tool(side_effect=...) 声明 NONE、IDEMPOTENT、NON_IDEMPOTENT。Java 冻结注册表策略，Python 核对策略，版本不一致时拒绝调用。仅 NONE 与 IDEMPOTENT 工具超时自动重试，含首次最多三次。幂等工具按租户和派发键锁定 PostgreSQL 回执，相同参数复用成功结果，参数冲突拒绝。外部适配器必须将 `agent_runtime.core.tool_receipt.dispatch_key.get()` 转交目标端并确认其支持幂等；外部成功但本地回执尚未提交的窗口仍依赖目标端。不可逆动作必须声明 NON_IDEMPOTENT。
+
+执行失败且显示待对账时，由管理员先查询外部系统。已执行则选择“登记已执行”并填写与节点输出契约一致的 JSON 对象；确认未执行且没有在途请求才可选择“确认未执行”。对账后再手动重试，已登记产物将复用。无法判定时保留阻断状态。
 
 ## 当前边界
 
-- 节点顺序执行，多个独立失败可全部记录。真正的并行失败验收属于 planned。
-- 顶层历史画布来自当次快照，子流程内部节点目前在诊断列表展示，嵌套画布展开与完整分支编辑器属于 planned。
-- 自动节点重试、端到端幂等键和完整供应商遥测仍属 planned。副作用声明不构成外部执行 exactly-once 保证。
-- 工作流诊断和执行列表不返回原始产物。显式授权采集、角色分级内容诊断、存储保留策略仍需完善。
+- 每次执行最多并行运行八个叶节点。显式空 edges 表示无控制依赖，inputRefs 仍建立数据依赖。
+- 草稿选择“子流程”再点“编辑子流程”，保存子流程版本后逐层保存父流程。最多五层，审批放在顶层。历史快照只读。
+- 发起人、工作流所有者及租户管理员可查完整诊断，其他成员只看节点摘要。规则来自 diagnosis_rules.json，不把推测当作根因。
 - 本轮浏览器测试使用隔离接口，未验证真实付费模型、生产渠道或公网基础设施。

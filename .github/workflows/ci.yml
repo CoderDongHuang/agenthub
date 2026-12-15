@@ -64,6 +64,17 @@ jobs:
   python:
     runs-on: ubuntu-22.04
     services:
+      postgres:
+        image: postgres:16
+        ports:
+          - 5432:5432
+        env:
+          POSTGRES_DB: agenthub_test
+          POSTGRES_USER: agenthub_test
+          POSTGRES_PASSWORD: isolated_test_only
+        options: >-
+          --health-cmd "pg_isready -U agenthub_test -d agenthub_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
         image: redis:7-alpine
         ports:
@@ -77,6 +88,7 @@ jobs:
       AGENTHUB_DEMO_MODE: 'true'
       AGENTHUB_INTERNAL_TOKEN: ci-internal-token-at-least-32-characters
       REDIS_URL: redis://localhost:6379/0
+      WORKFLOW_TEST_DSN: postgresql://agenthub_test:isolated_test_only@127.0.0.1:5432/agenthub_test
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
