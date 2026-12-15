@@ -16,7 +16,8 @@ class WorkflowAutomationServiceTest {
     final JdbcTemplate jdbc = mock(JdbcTemplate.class);
     final PythonAgentClient runtime = mock(PythonAgentClient.class);
     final ObjectMapper mapper = new ObjectMapper();
-    final WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test");
+    final WorkflowFailureInjection injection = mock(WorkflowFailureInjection.class);
+    final WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection);
     final List<List<Object>> writes = new ArrayList<>();
 
     void prepare(Map<String, Object> definition, List<Map<String, Object>> steps) throws Exception {
@@ -87,5 +88,13 @@ class WorkflowAutomationServiceTest {
         assertEquals("POLICY_REJECTED", WorkflowAutomationService.errorType(new SecurityException(), "tool"));
         assertEquals("TOOL_ERROR", WorkflowAutomationService.errorType(new IllegalStateException(), "tool"));
         assertEquals("UNKNOWN", WorkflowAutomationService.errorType(new IllegalStateException(), "agent"));
+    }
+
+    @Test void failureInjectionInterceptsBeforeAnyAgentOrExternalToolCall() throws Exception {
+        prepare(Map.of("nodes", List.of(Map.of("id", "a", "type", "agent", "agentId", 1), Map.of("id", "b", "type", "tool", "toolName", "send_payment")), "edges", List.of()), List.of());
+        doThrow(new java.util.concurrent.TimeoutException()).when(injection).check(anyString());
+        service.processQueuedExecutions();
+        verifyNoInteractions(runtime);
+        assertEquals(2, writes.stream().filter(write -> write.getFirst().toString().startsWith("INSERT INTO workflow_node_run") && "TIMEOUT".equals(write.get(5))).count());
     }
 }

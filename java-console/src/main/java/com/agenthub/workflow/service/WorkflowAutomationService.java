@@ -32,15 +32,18 @@ public class WorkflowAutomationService {
     private final HttpClient http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
             .connectTimeout(Duration.ofSeconds(5)).build();
     private final String internalToken;
+    private final WorkflowFailureInjection failureInjection;
 
     public WorkflowAutomationService(JdbcTemplate jdbc, ObjectMapper mapper, PythonAgentClient runtime,
                                      @Value("${python.runtime.base-url:http://localhost:8000}") String runtimeUrl,
-                                     @Value("${agenthub.internal-token}") String internalToken) {
+                                     @Value("${agenthub.internal-token}") String internalToken,
+                                     WorkflowFailureInjection failureInjection) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.runtime = runtime;
         this.runtimeUrl = runtimeUrl.replaceAll("/+$", "");
         this.internalToken = internalToken;
+        this.failureInjection = failureInjection;
     }
 
     public List<Map<String, Object>> templates(Long tenantId) {
@@ -262,6 +265,7 @@ public class WorkflowAutomationService {
             Object output;
             try {
                 recordNode(executionId, node, execution, "running", null);
+                failureInjection.check(nodeId);
                 Map<String, Object> nodeInput = graph.input(node, input, outputs);
                 output = executeNode(executionId, tenantId, execution, nodeInput, node, 0);
             } catch (Exception exception) {
