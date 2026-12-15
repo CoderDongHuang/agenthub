@@ -7,10 +7,13 @@ import api from '../../api'
 
 const { locale } = useI18n()
 
-type NodeType = 'entry' | 'agent' | 'approval' | 'tool' | 'output'
-interface FlowNode { id: number; type: NodeType; title: string; detail: string; x: number; y: number; failurePolicy?: string; auditEnabled?: boolean }
-interface WorkflowResource { id: number; name: string; description: string; status: string; updated_at: string; config: { version?: number; nodes?: FlowNode[] } }
-interface WorkflowExecution { id: number; status: string; started_at: string; result: { steps?: Array<{ nodeId: number; status: string }> } }
+type NodeType = 'entry' | 'agent' | 'approval' | 'tool' | 'output' | 'branch' | 'subflow'
+type NodeId = string | number
+interface FlowNode { id: NodeId; type: NodeType; title: string; detail: string; x: number; y: number; agentId?: number; prompt?: string; toolName?: string; inputRefs?: Array<{ fromNodeId: NodeId; outputKey: string }> }
+interface FlowEdge { source: NodeId; target: NodeId; condition?: string }
+interface WorkflowResource { id: number; name: string; description: string; status: string; updated_at: string; config: { version?: number; nodes?: FlowNode[]; edges?: FlowEdge[] } }
+interface WorkflowExecution { id: number; status: string; started_at: string; result: { steps?: Array<{ nodeId: NodeId; status: string; errorType?: string }> } }
+interface NodeRun { nodeId: NodeId; agentId?: number; status: string; errorType?: string; timestamp?: string; attempt: number; missingFields: string[]; upstreamInputSource?: string }
 
 const terminalExecutionStatuses = new Set(['completed', 'failed', 'cancelled', 'waiting_for_approval'])
 
@@ -24,27 +27,85 @@ const defaultNodes: FlowNode[] = [
 ]
 
 const workflow = ref<WorkflowResource | null>(null)
+const resources = ref<WorkflowResource[]>([])
+const executionId = ref<number>()
+const diagnostics = ref<NodeRun[]>([])
+const diagnosticError = ref('')
+const message = ref('请整理这条客户请求并给出处理建议。')
 const executions = ref<WorkflowExecution[]>([])
 const nodes = ref<FlowNode[]>([])
-const selectedId = ref(1)
+const selectedId = ref<NodeId>(1)
 const loading = ref(false)
 const saving = ref(false)
 const running = ref(false)
-const activeStep = ref(0)
 const selected = computed(() => nodes.value.find(node => node.id === selectedId.value) || nodes.value[0] || defaultNodes[0])
 const lastExecution = computed(() => executions.value[0])
+const displayedExecution = computed(() => executions.value.find(item => item.id === executionId.value))
+const nodeStates = computed(() => new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), step.status])))
+const failedNodes = computed(() => diagnostics.value.filter(run => run.status === 'failed'))
+const edges = computed<FlowEdge[]>(() => workflow.value?.config.edges ?? nodes.value.slice(1).map((node, index) => ({ source: nodes.value[index]!.id, target: node.id })))
+const connectors = computed(() => edges.value.flatMap(edge => {
+  const source = nodes.value.find(node => String(node.id) === String(edge.source))
+  const target = nodes.value.find(node => String(node.id) === String(edge.target))
+  if (!source || !target) return []
+  const x = source.x + 174, y = source.y + 42, dx = target.x - x, dy = target.y + 42 - y
+  return [{ ...edge, style: { left: x + 'px', top: y + 'px', width: Math.hypot(dx, dy) + 'px', transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)' } }]
+}))
 
-const typeLabel: Record<NodeType, string> = { entry: '入口', agent: 'Agent', approval: '审批', tool: '工具', output: '输出' }
+const typeLabel: Record<NodeType, string> = { entry: '入口', agent: 'Agent', approval: '审批', tool: '工具', output: '输出', branch: '条件', subflow: '子流程' }
+
+async function createWorkflow() {
+  const config = { version: 1, nodes: [
+    { id: 'request', type: 'entry', title: '客户请求', detail: '业务输入', x: 40, y: 80 },
+    { id: 'result', type: 'output', title: '处理结果', detail: '上游产物', x: 300, y: 80, inputRefs: [{ fromNodeId: 'request', outputKey: 'message' }] },
+  ], edges: [{ source: 'request', target: 'result' }] }
+  try {
+    const response = await api.post('/workspace/workflow', { name: '工单输入交接', description: '客户请求输入交接验证', status: 'draft', config }) as any
+    if (response.code !== 200) throw new Error(response.message)
+    resources.value.unshift(response.data)
+    await selectWorkflow(response.data.id)
+  } catch (error: any) { ElMessage.error(error?.message || '创建失败') }
+}
+
+function updateInputRefs(event: Event) {
+  try {
+    const value = JSON.parse((event.target as HTMLTextAreaElement).value)
+    if (!Array.isArray(value) || value.some(ref => !ref || !['string', 'number'].includes(typeof ref.fromNodeId) || typeof ref.outputKey !== 'string')) throw new Error()
+    selected.value.inputRefs = value
+  } catch { ElMessage.error('输入引用必须为包含 fromNodeId 和 outputKey 的 JSON 数组') }
+}
+
+async function selectWorkflow(id: number) {
+  workflow.value = resources.value.find(item => item.id === id) || null
+  nodes.value = workflow.value?.config.nodes || []
+  selectedId.value = nodes.value[0]?.id || 1
+  executions.value = []
+  executionId.value = undefined
+  diagnostics.value = []
+  await loadExecutions()
+}
+
+async function loadDiagnostics() {
+  diagnostics.value = []
+  diagnosticError.value = ''
+  if (!executionId.value) return
+  try {
+    const response = await api.get('/workspace/workflow/executions/' + executionId.value + '/diagnostics') as any
+    if (response.code !== 200) throw new Error(response.message)
+    diagnostics.value = response.data.nodeRuns
+    if (response.data.missingFields?.length) diagnosticError.value = 'UNKNOWN · 缺失 ' + response.data.missingFields.join(', ')
+  } catch { diagnosticError.value = '诊断数据读取失败，请稍后重试' }
+}
 
 async function load() {
   loading.value = true
   try {
     const response = await api.get('/workspace/workflow') as any
-    const resources = response.data || []
-    workflow.value = resources[0] || null
-    nodes.value = workflow.value?.config?.nodes?.length ? workflow.value.config.nodes : defaultNodes
-    selectedId.value = nodes.value[0]?.id || 1
-    if (workflow.value) await loadExecutions()
+    if (response.code !== 200) throw new Error(response.message)
+    resources.value = response.data || []
+    if (resources.value[0]) await selectWorkflow(resources.value[0].id)
+  } catch (error: any) {
+    ElMessage.error(error?.message || '工作流读取失败')
   } finally {
     loading.value = false
   }
@@ -53,6 +114,8 @@ async function loadExecutions() {
   if (!workflow.value) return
   const response = await api.get(`/workspace/workflow/${workflow.value.id}/executions`) as any
   executions.value = response.data || []
+  if (!executionId.value && executions.value[0]) executionId.value = executions.value[0].id
+  await loadDiagnostics()
 }
 async function waitForExecution(executionId: number) {
   const deadline = Date.now() + 90_000
@@ -65,7 +128,7 @@ async function waitForExecution(executionId: number) {
   throw new Error('流程仍在后台执行，请稍后刷新查看结果')
 }
 async function save() {
-  if (!workflow.value || saving.value) return
+  if (!workflow.value || saving.value) return false
   saving.value = true
   try {
     const response = await api.put(`/workspace/workflow/${workflow.value.id}`, {
@@ -74,44 +137,50 @@ async function save() {
       status: 'draft',
       config: { ...workflow.value.config, version: Number(workflow.value.config.version || 1) + 1, nodes: nodes.value },
     }) as any
+    if (response.code !== 200) throw new Error(response.message || '保存失败')
     workflow.value = response.data
+    const index = resources.value.findIndex(item => item.id === workflow.value?.id)
+    if (index >= 0) resources.value[index] = response.data
     ElMessage.success('流程草稿已保存到工作区')
+    return true
+  } catch (error: any) {
+    ElMessage.error(error?.message || '保存失败')
+    return false
   } finally {
     saving.value = false
   }
 }
 function addApproval() {
-  const id = Math.max(0, ...nodes.value.map(node => node.id)) + 1
-  nodes.value.push({ id, type: 'approval', title: '新的审批节点', detail: '点击右侧配置触发条件', x: 270, y: 300, failurePolicy: 'stop', auditEnabled: true })
-  selectedId.value = id
+  addNode('approval', '人工复核', '等待人工审批')
 }
 function addNode(type: NodeType, title: string, detail: string) {
-  const id = Math.max(0, ...nodes.value.map(node => node.id)) + 1
-  nodes.value.push({ id, type, title, detail, x: 270 + (nodes.value.length % 2) * 220, y: 300, failurePolicy: 'stop', auditEnabled: true })
+  const id = 'node-' + crypto.randomUUID()
+  const previous = nodes.value.at(-1)
+  if (workflow.value?.config.edges && previous) workflow.value.config.edges.push({ source: previous.id, target: id })
+  nodes.value.push({ id, type, title, detail, x: 40 + (nodes.value.length % 4) * 220, y: 60 + Math.floor(nodes.value.length / 4) * 160 })
   selectedId.value = id
 }
 async function runFlow() {
   if (running.value || !workflow.value) return
   running.value = true
-  activeStep.value = 0
   try {
-    await save()
-    const response = await api.post(`/workspace/workflow/${workflow.value.id}/run`, {}) as any
+    if (!(await save())) return
+    const response = await api.post(`/workspace/workflow/${workflow.value.id}/run`, { message: message.value }) as any
     if (response.code !== 200) throw new Error(response.message)
-    const executionId = Number(response.data?.executionId || response.data?.id)
-    const execution = executionId ? await waitForExecution(executionId) : response.data
-    const completedIds = new Set((execution?.result?.steps || execution?.steps || [])
-      .filter((step: any) => step.status === 'completed').map((step: any) => Number(step.nodeId)))
-    activeStep.value = nodes.value.filter(node => completedIds.has(node.id)).length
+    executionId.value = Number(response.data?.executionId || response.data?.id)
+    const execution = executionId.value ? await waitForExecution(executionId.value) : response.data
     const statusMessages: Record<string, string> = {
       completed: '流程执行完成',
       waiting_for_approval: '流程正在等待人工审批',
       queued: '节点已进入执行队列',
-      failed: '流程因无效节点停止',
+      failed: '流程执行失败，请查看节点诊断',
+      cancelled: '流程已取消',
     }
     const executionStatus = execution?.status || response.data?.status || 'queued'
-    const message = statusMessages[executionStatus] || `流程状态：${executionStatus}`
-    executionStatus === 'failed' ? ElMessage.error(message) : ElMessage.success(message)
+    const notification = statusMessages[executionStatus] || `流程状态：${executionStatus}`
+    if (executionStatus === 'completed') ElMessage.success(notification)
+    else if (executionStatus === 'failed') ElMessage.error(notification)
+    else ElMessage.warning(notification)
   } catch (error: any) {
     ElMessage.error(error?.message || '流程运行失败')
   } finally {
@@ -125,44 +194,57 @@ onMounted(load)
   <div class="console-page workflow-page" v-loading="loading">
     <div class="console-page-head">
       <div class="console-page-head__copy"><span>多 Agent 协作</span><h1>流程编排</h1><p>把 Agent、工具、判断与人工审批组成一条可观察、可复用的业务流程。</p></div>
-      <div class="console-page-actions"><button class="console-secondary" :disabled="saving" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || !workflow" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
+      <div class="console-page-actions"><button class="console-secondary" @click="createWorkflow"><el-icon><Plus /></el-icon> 新建流程</button><button class="console-secondary" :disabled="saving || !workflow" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || !workflow" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
     </div>
 
     <section class="workflow-summary">
       <div><span class="summary-icon sage"><el-icon><Connection /></el-icon></span><strong>{{ workflow?.name || '流程编排' }}</strong><small>{{ nodes.length }} {{ locale === 'en-US' ? 'nodes' : '个节点' }} · 配置持久化到工作区</small></div>
-      <div><span>预计耗时</span><strong>{{ locale === 'en-US' ? '18 sec' : '18 秒' }}</strong><small>不含人工审批等待</small></div>
-      <div><span>风险节点</span><strong>{{ locale === 'en-US' ? '1 node' : '1 个' }}</strong><small>金额复核会暂停执行</small></div>
+      <div><span>失败节点</span><strong>{{ failedNodes.length }}</strong><small>{{ diagnosticError || '当前运行诊断' }}</small></div>
+      <div><span>审批节点</span><strong>{{ nodes.filter(node => node.type === 'approval').length }}</strong><small>执行到审批节点时暂停</small></div>
       <div><span>最近执行</span><strong>{{ lastExecution?.status || '暂无' }}</strong><small>{{ lastExecution?.started_at || '尚未产生执行记录' }}</small></div>
+    </section>
+
+    <section class="execution-controls">
+      <el-select :model-value="workflow?.id" placeholder="选择工作流" aria-label="选择工作流" @change="selectWorkflow"><el-option v-for="item in resources" :key="item.id" :value="item.id" :label="item.name" /></el-select>
+      <el-select v-model="executionId" placeholder="选择执行记录" aria-label="选择执行记录" @change="loadDiagnostics"><el-option v-for="item in executions" :key="item.id" :value="item.id" :label="'#' + item.id + ' · ' + item.status" /></el-select>
+      <el-input v-model="message" aria-label="业务输入" placeholder="业务输入" />
     </section>
 
     <div class="studio-shell">
       <aside class="node-palette">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
         <button @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
-        <button @click="addNode('agent', '条件判断', '按字段或意图分流')"><el-icon><SetUp /></el-icon><span><strong>条件判断</strong><small>按字段或意图分流</small></span><el-icon><Plus /></el-icon></button>
-        <button @click="addNode('output', '消息通知', '发送到协作渠道')"><el-icon><Promotion /></el-icon><span><strong>消息通知</strong><small>发送到协作渠道</small></span><el-icon><Plus /></el-icon></button>
-        <div class="template-note"><strong>常用模板</strong><p>客服转人工、合同审阅、报销核验和周报生成可从场景模板快速创建。</p></div>
+        <button @click="addNode('agent', '处理请求', 'Agent')"><el-icon><SetUp /></el-icon><span><strong>Agent</strong><small>处理业务输入</small></span><el-icon><Plus /></el-icon></button>
+        <button @click="addNode('output', '处理结果', '输出')"><el-icon><Promotion /></el-icon><span><strong>输出</strong><small>返回节点产物</small></span><el-icon><Plus /></el-icon></button>
       </aside>
 
       <section class="flow-canvas">
         <div class="canvas-toolbar"><span>{{ workflow?.name || '流程' }} / {{ workflow?.status || 'draft' }}</span><b><i /> 更改后需保存</b></div>
         <div class="canvas-grid">
-          <span class="connector c1" /><span class="connector c2" /><span class="connector c3" /><span class="connector c4" /><span class="connector c5" />
-          <button v-for="(node, nodeIndex) in nodes" :key="node.id" :class="['flow-node-card', node.type, { selected: selectedId === node.id, passed: activeStep >= nodeIndex + 1 }]" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @click="selectedId = node.id">
+          <span v-for="(edge, index) in connectors" :key="index" class="connector" :style="edge.style" :data-source="edge.source" :data-target="edge.target"><small>{{ edge.condition }}</small></span>
+          <button v-for="node in nodes" :key="node.id" :data-node-id="node.id" :class="['flow-node-card', node.type, nodeStates.get(String(node.id)), { selected: selectedId === node.id }]" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @click="selectedId = node.id">
             <span>{{ typeLabel[node.type] }}</span><strong>{{ node.title }}</strong><small>{{ node.detail }}</small><i />
           </button>
         </div>
       </section>
 
-      <aside class="property-panel">
+      <aside v-if="nodes.length" class="property-panel">
         <div class="studio-title"><span>节点设置</span><small>#{{ selected.id }}</small></div>
         <label><span>节点名称</span><input v-model="selected.title" /></label>
         <label><span>说明</span><textarea v-model="selected.detail" rows="3" /></label>
-        <label><span>失败处理</span><select v-model="selected.failurePolicy"><option value="stop">停止并通知负责人</option><option value="retry">重试 2 次后继续</option><option value="manual">转人工处理</option></select></label>
-        <div class="policy-toggle"><span><strong>记录输入与输出</strong><small>写入审计轨迹</small></span><el-switch v-model="selected.auditEnabled" /></div>
-        <div class="property-tip"><el-icon><CircleCheck /></el-icon><p><strong>节点配置有效</strong><span>发布前会再次检查模型、工具权限和审批策略。</span></p></div>
+        <label v-if="selected.type === 'agent'"><span>Agent ID</span><input v-model.number="selected.agentId" type="number" min="1" /></label>
+        <label v-if="selected.type === 'agent'"><span>处理要求</span><textarea v-model="selected.prompt" rows="3" /></label>
+        <label v-if="selected.type === 'tool'"><span>工具名称</span><input v-model="selected.toolName" /></label>
+        <label><span>输入引用</span><textarea :key="String(selected.id)" :value="JSON.stringify(selected.inputRefs || [], null, 2)" rows="5" @change="updateInputRefs" /></label>
+        <div v-for="run in diagnostics.filter(item => String(item.nodeId) === String(selected.id))" :key="run.attempt" class="node-diagnosis"><strong>{{ run.status }}</strong><p>{{ run.errorType || '—' }} · Agent {{ run.agentId ?? '—' }}</p><small>{{ run.timestamp }} · {{ run.attempt }}</small><p v-if="run.missingFields.length">UNKNOWN · {{ run.missingFields.join(', ') }}</p><p v-if="run.upstreamInputSource">{{ run.upstreamInputSource }}</p></div>
       </aside>
     </div>
+    <section class="failure-list" aria-label="节点诊断">
+      <h2>节点诊断</h2>
+      <p v-if="diagnosticError" role="alert">{{ diagnosticError }}</p>
+      <p v-else-if="!failedNodes.length">{{ executionId ? '当前没有失败节点记录' : '暂无执行记录' }}</p>
+      <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th></tr></thead><tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="selectedId = run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td></tr></tbody></table>
+    </section>
   </div>
 </template>
 
@@ -207,13 +289,20 @@ onMounted(load)
 .flow-node-card.tool { border-top: 3px solid var(--console-coral); }
 .flow-node-card.output, .flow-node-card.entry { border-top: 3px solid var(--console-primary); }
 .flow-node-card.selected { outline: 3px solid rgba(82,115,99,.14); border-color: var(--console-primary); }
-.flow-node-card.passed > i { background: var(--console-green); box-shadow: 0 0 0 4px rgba(86,134,108,.12); }
+.flow-node-card.completed > i { background: var(--console-green); }
+.flow-node-card.failed { border-color: #b83c3c; }
+.flow-node-card.failed > i { background: #b83c3c; }
+.flow-node-card.skipped { opacity: .6; }
+.flow-node-card.waiting_for_approval > i { background: #a76b14; }
+.execution-controls { display: flex; gap: 12px; margin-top: 16px; }
+.execution-controls > * { min-width: 180px; flex: 1; }
+.failure-list { margin-top: 20px; overflow-x: auto; }
+.failure-list h2 { font-size: 16px; }
+.failure-list table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.failure-list td, .failure-list th { padding: 12px 8px; text-align: left; border-bottom: 1px solid var(--console-line); }
+.node-diagnosis { margin-top: 16px; font-size: 12px; overflow-wrap: anywhere; }
+@media (max-width: 760px) { .execution-controls { flex-direction: column; } }
 .connector { position: absolute; z-index: 0; height: 2px; background: #bfc9c1; transform-origin: left center; }
-.connector.c1 { left: 214px; top: 177px; width: 78px; transform: rotate(-23deg); }
-.connector.c2 { left: 424px; top: 102px; width: 51px; }
-.connector.c3 { left: 649px; top: 102px; width: 51px; }
-.connector.c4 { left: 560px; top: 144px; width: 120px; transform: rotate(90deg); }
-.connector.c5 { left: 649px; top: 262px; width: 51px; }
 .property-panel label { display: block; margin-top: 16px; }
 .property-panel label > span { display: block; margin-bottom: 7px; color: var(--console-muted); font-size: 12px; font-weight: 700; }
 .property-panel input, .property-panel textarea, .property-panel select { width: 100%; padding: 10px; border: 1px solid var(--console-line); border-radius: 6px; outline: 0; background: white; color: var(--console-ink); font: inherit; font-size: 12px; resize: none; }
@@ -226,6 +315,6 @@ onMounted(load)
 .property-tip p { display: flex; flex-direction: column; gap: 4px; }
 .property-tip strong { font-size: 12px; }
 .property-tip span { font-size: 12px; line-height: 1.5; }
-@media (max-width: 1200px) { .studio-shell { grid-template-columns: 190px minmax(650px, 1fr); } .property-panel { display: none; } }
+@media (max-width: 1200px) { .studio-shell { height: auto; grid-template-columns: 190px minmax(0, 1fr); } .property-panel { grid-column: 1 / -1; border-top: 1px solid var(--console-line); } }
 @media (max-width: 760px) { .workflow-summary { grid-template-columns: 1fr 1fr; } .workflow-summary > div { border-bottom: 1px solid var(--console-line); } .workflow-summary > div:first-child { grid-column: 1 / -1; } .studio-shell { height: auto; grid-template-columns: 1fr; overflow: visible; } .node-palette { border-right: 0; border-bottom: 1px solid var(--console-line); } .flow-canvas { min-height: 520px; overflow-x: auto; } }
 </style>
