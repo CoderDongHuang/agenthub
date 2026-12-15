@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.agenthub.grpc.PythonAgentClient;
 import com.agenthub.grpc.stub.ExecutionRequest;
 import com.agenthub.grpc.stub.ExecutionResponse;
+import com.agenthub.observability.service.TraceService;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -34,11 +35,12 @@ public class WorkflowAutomationService {
     private final String internalToken;
     private final WorkflowFailureInjection failureInjection;
     private final WorkflowDefinitionSnapshot snapshots;
+    private final TraceService traces;
 
     public WorkflowAutomationService(JdbcTemplate jdbc, ObjectMapper mapper, PythonAgentClient runtime,
                                      @Value("${python.runtime.base-url:http://localhost:8000}") String runtimeUrl,
                                      @Value("${agenthub.internal-token}") String internalToken,
-                                     WorkflowFailureInjection failureInjection, WorkflowDefinitionSnapshot snapshots) {
+                                     WorkflowFailureInjection failureInjection, WorkflowDefinitionSnapshot snapshots, TraceService traces) {
         this.jdbc = jdbc;
         this.mapper = mapper;
         this.runtime = runtime;
@@ -46,6 +48,7 @@ public class WorkflowAutomationService {
         this.internalToken = internalToken;
         this.failureInjection = failureInjection;
         this.snapshots = snapshots;
+        this.traces = traces;
     }
 
     public List<Map<String, Object>> templates(Long tenantId) {
@@ -335,19 +338,49 @@ public class WorkflowAutomationService {
         AtomicReference<String> runtimeError = new AtomicReference<>();
         Map<String, Object> snapshot = asMap(node.get("agentSnapshot"));
         if (snapshot.isEmpty()) throw new WorkflowGraph.DependencyMissingException("Agent snapshot is missing. Create a new execution.");
+        Map<String, Object> agentConfig = asMap(snapshot.get("config"));
+        String sessionId = "workflow-" + executionId + "-" + sha256(text(node.get("id"))).substring(0, 20) + "-" + execution.get("attempt_count");
+        UUID traceId = traces.start(tenantId, sessionId, agentId, longValue(snapshot.get("id")),
+                text(agentConfig.get("model")), "workflow_snapshot", null);
+        jdbc.update("UPDATE workflow_node_run SET trace_id=?,agent_version_id=?,agent_version=?,model=? WHERE execution_id=? AND node_id=? AND attempt=?",
+                traceId, longValue(snapshot.get("id")), intValue(snapshot.get("version"), 0), text(agentConfig.get("model")),
+                executionId, text(node.get("id")), intValue(execution.get("attempt_count"), 1));
+        java.time.Instant started = java.time.Instant.now();
+        java.util.concurrent.atomic.AtomicLong firstToken = new java.util.concurrent.atomic.AtomicLong(-1);
+        Map<String, java.time.Instant> toolStarts = new java.util.concurrent.ConcurrentHashMap<>();
         ExecutionRequest request = ExecutionRequest.newBuilder()
-                .setSessionId("workflow-" + executionId + "-" + text(node.get("id")) + "-" + execution.get("attempt_count"))
+                .setSessionId(sessionId)
                 .setAgentId(String.valueOf(agentId)).setTenantId(String.valueOf(tenantId))
                 .putVariables("agent_snapshot", json(snapshot.get("config")))
                 .putVariables("agent_version", text(snapshot.get("version")))
+                .putVariables("trace_id", traceId.toString())
                 .setUserId(text(execution.get("created_by"))).setMessage(message).setChannel("workflow").build();
-        runtime.executeAgent(request, response -> {
-            if (response.getType() == ExecutionResponse.Type.TEXT) reply.append(response.getContent());
-            if (response.getType() == ExecutionResponse.Type.ERROR) runtimeError.set(response.getContent());
-        }, failure::set, () -> { });
-        if (failure.get() != null) throw new IllegalStateException("Agent execution failed", failure.get());
-        if (runtimeError.get() != null) throw new IllegalStateException(runtimeError.get());
-        return reply.toString();
+        try {
+            runtime.executeAgent(request, response -> {
+                if (response.getType() == ExecutionResponse.Type.TEXT) {
+                    reply.append(response.getContent());
+                    firstToken.compareAndSet(-1, traces.elapsedMillis(started));
+                }
+                if (response.getType() == ExecutionResponse.Type.ERROR) runtimeError.set(response.getContent());
+                if (response.getType() == ExecutionResponse.Type.TOOL_START) toolStarts.put(response.getToolName(), java.time.Instant.now());
+                if (response.getType() == ExecutionResponse.Type.TOOL_END) {
+                    var toolStarted = toolStarts.remove(response.getToolName());
+                    traces.addSpan(traceId, "tool", response.getToolName(), response.getContent().startsWith("Error:") ? "failed" : "completed",
+                            Map.of(), Map.of(), Map.of(), toolStarted == null ? 0 : traces.elapsedMillis(toolStarted));
+                }
+                if (response.getType() == ExecutionResponse.Type.APPROVAL_WAIT)
+                    traces.addSpan(traceId, "approval", response.getToolName(), "waiting", Map.of(), Map.of(), Map.of(), 0);
+            }, failure::set, () -> { });
+            if (failure.get() != null) throw new IllegalStateException("Agent execution failed", failure.get());
+            if (runtimeError.get() != null) throw new IllegalStateException("Agent runtime returned an error");
+            traces.complete(traceId, "success", 0, 0, null, traces.elapsedMillis(started), null);
+            return reply.toString();
+        } catch (RuntimeException exception) {
+            traces.complete(traceId, "failed", 0, 0, null, traces.elapsedMillis(started), null);
+            throw exception;
+        } finally {
+            if (firstToken.get() >= 0) jdbc.update("UPDATE execution_trace SET first_token_latency_ms=? WHERE trace_id=?", firstToken.get(), traceId);
+        }
     }
 
     private Object executeTool(long tenantId, Map<String, Object> input, Map<String, Object> node) {
@@ -392,8 +425,33 @@ public class WorkflowAutomationService {
                 throw new IllegalStateException("Approval nodes in subflows must be promoted to the parent workflow");
             }
             String childId = text(child.get("id"));
-            if (graph.active(childId, outputs)) outputs.put(childId, outputMap(
-                    executeNode(executionId, tenantId, execution, graph.input(child, input, outputs), child, depth)));
+            Map<String, Object> tracked = new LinkedHashMap<>(child);
+            tracked.put("id", text(node.get("id")) + "/" + childId);
+            tracked.put("inputRefs", WorkflowGraph.maps(child.get("inputRefs")).stream().map(ref ->
+                    Map.of("fromNodeId", text(node.get("id")) + "/" + text(ref.get("fromNodeId")), "outputKey", ref.get("outputKey"))).toList());
+            if (!graph.active(childId, outputs)) {
+                recordNode(executionId, tracked, execution, "skipped", null);
+                continue;
+            }
+            recordNode(executionId, tracked, execution, "running", null);
+            event(executionId, text(tracked.get("id")), "node_started", Map.of("type", text(child.get("type"))));
+            try {
+                failureInjection.check(text(tracked.get("id")));
+                Object output = executeNode(executionId, tenantId, execution, graph.input(child, input, outputs), tracked, depth);
+                outputs.put(childId, outputMap(output));
+                recordNode(executionId, tracked, execution, "completed", null);
+                event(executionId, text(tracked.get("id")), "node_completed", Map.of());
+            } catch (Exception exception) {
+                String error = errorType(exception, text(child.get("type")));
+                recordNode(executionId, tracked, execution, "failed", error);
+                Map<String, Object> detail = new LinkedHashMap<>();
+                detail.put("nodeId", tracked.get("id"));
+                detail.put("agentId", child.get("agentId"));
+                detail.put("errorType", error);
+                detail.put("timestamp", java.time.Instant.now().toString());
+                event(executionId, text(tracked.get("id")), "execution_error", detail);
+                throw new IllegalStateException("Subflow node failed", exception);
+            }
         }
         return Map.of("result", outputs);
     }
@@ -443,11 +501,13 @@ public class WorkflowAutomationService {
 
     private void recordNode(Long executionId, Map<String, Object> node, Map<String, Object> execution,
                             String status, String errorType) {
-        jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,agent_id,status,error_type,attempt,upstream_input_source) " +
-                        "VALUES (?,?,?,?,?,?,?::jsonb) ON CONFLICT(execution_id,node_id,attempt) DO UPDATE " +
+        Map<String, Object> snapshot = asMap(node.get("agentSnapshot"));
+        jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,agent_id,status,error_type,attempt,upstream_input_source,agent_version_id,agent_version,model) " +
+                        "VALUES (?,?,?,?,?,?,?::jsonb,?,?,?) ON CONFLICT(execution_id,node_id,attempt) DO UPDATE " +
                         "SET status=EXCLUDED.status,error_type=EXCLUDED.error_type,recorded_at=NOW()",
                 executionId, text(node.get("id")), longValue(node.get("agentId")), status, errorType,
-                intValue(execution.get("attempt_count"), 1), json(node.getOrDefault("inputRefs", List.of())));
+                intValue(execution.get("attempt_count"), 1), json(node.getOrDefault("inputRefs", List.of())),
+                longValue(snapshot.get("id")), snapshot.get("version"), asMap(snapshot.get("config")).get("model"));
     }
 
     private boolean approved(Long executionId, String nodeId) {

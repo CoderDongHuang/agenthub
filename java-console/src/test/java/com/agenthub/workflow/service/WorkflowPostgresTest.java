@@ -26,7 +26,8 @@ class WorkflowPostgresTest {
             ObjectMapper mapper = new ObjectMapper();
             PythonAgentClient runtime = mock(PythonAgentClient.class);
             WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", mock(WorkflowFailureInjection.class),
-                    new WorkflowDefinitionSnapshot(jdbc, mapper, new com.agenthub.release.service.AgentVersionService(jdbc, mapper)));
+                    new WorkflowDefinitionSnapshot(jdbc, mapper, new com.agenthub.release.service.AgentVersionService(jdbc, mapper)),
+                    new com.agenthub.observability.service.TraceService(jdbc, mapper));
             Map<String, Object> definition = Map.of("nodes", List.of(Map.of("id", "entry", "type", "entry"),
                     Map.of("id", "out", "type", "output", "inputRefs", List.of(Map.of("fromNodeId", "entry", "outputKey", "message")))));
             Long workflow = jdbc.queryForObject("INSERT INTO workspace_resource(tenant_id,resource_type,resource_key,name,config) VALUES (7,'workflow','test','test',?::jsonb) RETURNING id", Long.class, mapper.writeValueAsString(definition));
@@ -62,6 +63,8 @@ class WorkflowPostgresTest {
             assertEquals("original-model", config.get("model"));
             assertEquals("original prompt", config.get("systemPrompt"));
             assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, frozen));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run n JOIN execution_trace t ON t.trace_id=n.trace_id WHERE n.execution_id=? AND n.node_id='sub/nested-agent' AND n.model='original-model' AND t.status='success'", Integer.class, frozen));
+            assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM execution_span s JOIN execution_trace t ON s.trace_id=t.trace_id WHERE t.tenant_id=7 AND (s.input<>'{}'::jsonb OR s.output<>'{}'::jsonb)", Integer.class));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

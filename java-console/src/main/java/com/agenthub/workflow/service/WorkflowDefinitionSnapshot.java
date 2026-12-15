@@ -20,15 +20,20 @@ public class WorkflowDefinitionSnapshot {
     }
 
     public Map<String, Object> capture(long tenantId, Map<String, Object> definition, String routingKey) {
-        return capture(tenantId, definition, routingKey, new HashSet<>(), 0);
+        return capture(tenantId, definition, routingKey, new HashSet<>(), new HashSet<>(), 0, "");
     }
 
     private Map<String, Object> capture(long tenantId, Map<String, Object> definition, String routingKey,
-                                        Set<Long> ancestors, int depth) {
+                                        Set<Long> ancestors, Set<String> nodePaths, int depth, String prefix) {
         if (depth > 5) throw new IllegalArgumentException("Subflow nesting exceeds five levels");
         Map<String, Object> frozen = mapper.convertValue(definition, new TypeReference<>() {});
         WorkflowGraph graph = new WorkflowGraph(frozen);
         for (Map<String, Object> node : graph.nodes) {
+            String path = prefix + node.get("id");
+            if (path.length() > 100) throw new IllegalArgumentException("Nested node paths must be at most 100 characters");
+            if (!nodePaths.add(path)) throw new IllegalArgumentException("Nested node paths must be unique");
+            if (depth > 0 && "approval".equals(node.get("type")))
+                throw new IllegalArgumentException("Approval nodes in subflows must be promoted to the parent workflow");
             node.remove("agentSnapshot");
             node.remove("subflowSnapshot");
             if ("agent".equals(node.get("type"))) {
@@ -53,7 +58,7 @@ public class WorkflowDefinitionSnapshot {
                 Map<String, Object> child;
                 try { child = mapper.readValue(configs.getFirst(), new TypeReference<>() {}); }
                 catch (Exception exception) { throw new IllegalArgumentException("Invalid subflow configuration", exception); }
-                node.put("subflowSnapshot", capture(tenantId, child, routingKey, ancestors, depth + 1));
+                node.put("subflowSnapshot", capture(tenantId, child, routingKey, ancestors, nodePaths, depth + 1, path + "/"));
                 ancestors.remove(templateId);
             }
         }

@@ -18,10 +18,12 @@ class WorkflowAutomationServiceTest {
     final ObjectMapper mapper = new ObjectMapper();
     final WorkflowFailureInjection injection = mock(WorkflowFailureInjection.class);
     final WorkflowDefinitionSnapshot snapshots = mock(WorkflowDefinitionSnapshot.class);
-    final WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection, snapshots);
+    final com.agenthub.observability.service.TraceService traces = mock(com.agenthub.observability.service.TraceService.class);
+    final WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection, snapshots, traces);
     final List<List<Object>> writes = new ArrayList<>();
 
     void prepare(Map<String, Object> definition, List<Map<String, Object>> steps) throws Exception {
+        when(traces.start(anyLong(), anyString(), anyLong(), nullable(Long.class), anyString(), anyString(), isNull())).thenReturn(UUID.randomUUID());
         when(jdbc.queryForList(anyString(), eq(Long.class), any(Object[].class))).thenReturn(List.of(9L));
         when(jdbc.queryForMap(anyString(), any(Object[].class))).thenReturn(Map.of(
                 "tenant_id", 7L, "created_by", 2L, "workflow_id", 4L, "workflow_name", "test",
@@ -53,6 +55,8 @@ class WorkflowAutomationServiceTest {
         assertEquals("1", requests.getFirst().getAgentId());
         assertEquals("2", requests.getFirst().getVariablesOrThrow("agent_version"));
         assertTrue(requests.getFirst().getVariablesOrThrow("agent_snapshot").contains("frozen"));
+        assertDoesNotThrow(() -> UUID.fromString(requests.getFirst().getVariablesOrThrow("trace_id")));
+        verify(traces, times(2)).complete(any(), eq("success"), eq(0), eq(0), isNull(), anyLong(), isNull());
         assertTrue(requests.get(1).getMessage().contains("artifact-1"));
         assertFalse(requests.get(1).getMessage().contains("original"));
         assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workspace_execution SET status=?") && "completed".equals(write.get(1))));
@@ -92,6 +96,30 @@ class WorkflowAutomationServiceTest {
         assertEquals("POLICY_REJECTED", WorkflowAutomationService.errorType(new SecurityException(), "tool"));
         assertEquals("TOOL_ERROR", WorkflowAutomationService.errorType(new IllegalStateException(), "tool"));
         assertEquals("UNKNOWN", WorkflowAutomationService.errorType(new IllegalStateException(), "agent"));
+    }
+
+    @Test void runtimeFailureClosesLinkedTraceAndKeepsToolSpansContentFree() throws Exception {
+        prepare(Map.of("nodes", List.of(Map.of("id", "a", "type", "agent", "agentId", 1,
+                "agentSnapshot", Map.of("version", 2, "config", Map.of("model", "frozen"))))), List.of());
+        doAnswer(invocation -> {
+            Consumer<ExecutionResponse> response = invocation.getArgument(1);
+            response.accept(ExecutionResponse.newBuilder().setType(ExecutionResponse.Type.TOOL_START).setToolName("lookup").build());
+            response.accept(ExecutionResponse.newBuilder().setType(ExecutionResponse.Type.TOOL_END).setToolName("lookup").setContent("private customer data").build());
+            response.accept(ExecutionResponse.newBuilder().setType(ExecutionResponse.Type.ERROR).setContent("password=private").build());
+            return null;
+        }).when(runtime).executeAgent(any(), any(), any(), any());
+        service.processQueuedExecutions();
+        verify(traces).addSpan(any(), eq("tool"), eq("lookup"), eq("completed"), eq(Map.of()), eq(Map.of()), eq(Map.of()), anyLong());
+        verify(traces).complete(any(), eq("failed"), eq(0), eq(0), isNull(), anyLong(), isNull());
+        assertFalse(writes.toString().contains("password=private"));
+        assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workflow_node_run SET trace_id=")));
+    }
+
+    @Test void legacyAgentExecutionWithoutSnapshotFailsBeforeCallingRuntime() throws Exception {
+        prepare(Map.of("nodes", List.of(Map.of("id", "a", "type", "agent", "agentId", 1))), List.of());
+        service.processQueuedExecutions();
+        verifyNoInteractions(runtime);
+        assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("INSERT INTO workflow_node_run") && "DEPENDENCY_MISSING".equals(write.get(5))));
     }
 
     @Test void failureInjectionInterceptsBeforeAnyAgentOrExternalToolCall() throws Exception {
