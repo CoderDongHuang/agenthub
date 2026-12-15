@@ -8,6 +8,9 @@ import { useAuthStore } from '../../stores/auth'
 import { useI18n } from 'vue-i18n'
 import api from '../../api'
 import StatusBadge from '../../components/StatusBadge.vue'
+import RunReview from './RunReview.vue'
+const view = ref<'graph'|'timeline'|'trace'|'compare'>('graph')
+let generation = 0
 import { anomalies, canonical, statusInfo } from '../../components/runStatus'
 
 const { locale } = useI18n()
@@ -234,6 +237,8 @@ async function selectWorkflow(id: number) {
 }
 
 async function loadDiagnostics() {
+  const request = ++generation
+  view.value = 'graph'
   const id = executionId.value
   meta.value = {}
   panel.value = 'graph'
@@ -248,7 +253,7 @@ async function loadDiagnostics() {
   try {
     const response = await api.get('/workspace/workflow/executions/' + executionId.value + '/diagnostics') as any
     if (response.code !== 200) throw new Error(response.message)
-    if (id !== executionId.value) return
+    if (id !== executionId.value || request !== generation) return
     summaryOnly.value = response.data.summaryOnly === true
     meta.value = response.data
     diagnostics.value = (response.data.nodeRuns || []).map((r: NodeRun) => ({ ...r, status: canonical(r.status) === 'unknown' ? r.status : canonical(r.status), missingFields: r.missingFields || [] }))
@@ -263,7 +268,7 @@ async function loadDiagnostics() {
     events.value = [...(response.data.events || [])].sort((a,b) => a.sequence-b.sequence)
     if (!diagnostics.value.length) diagnosticError.value = '节点数据尚不可用'
     if (response.data.missingFields?.length) diagnosticError.value = 'UNKNOWN · 缺失 ' + response.data.missingFields.join(', ')
-  } catch { if (id === executionId.value) diagnosticError.value = '诊断数据读取失败，请稍后重试' }
+  } catch { if (id === executionId.value && request === generation) diagnosticError.value = '诊断数据读取失败，请稍后重试' }
 }
 
 function editDefinition() {
@@ -494,11 +499,15 @@ onMounted(load)
         <button class="console-secondary" :disabled="transitioning" @click="transitionExecution('reject', node.nodeId)"><el-icon><Close /></el-icon>拒绝</button>
       </div>
     </section>
-    <nav v-if="executionId && !summaryOnly" class="run-tabs" aria-label="运行视图">
+    <nav v-if="executionId && !summaryOnly" class="execution-actions" aria-label="复盘视图">
+      <button v-for="(label,key) in {graph:'流程图',timeline:'时间线',trace:'Trace',compare:'运行对比'}" :key="key" :aria-pressed="view===key" :class="view===key?'console-primary':'console-secondary'" @click="view=key">{{ label }}</button>
+    </nav>
+    <RunReview v-if="executionId && !summaryOnly && (view==='trace'||view==='compare')" :key="executionId" :mode="view" :runs="diagnostics" :options="executions.filter(e=>e.id!==executionId).map(e=>e.id)" />
+    <nav v-if="executionId && !summaryOnly && view==='graph'" class="run-tabs" aria-label="运行视图">
       <button :aria-pressed="panel==='graph'" @click="panel='graph'">依赖图</button>
       <button :aria-pressed="panel==='detail'" @click="panel='detail'">详情</button>
     </nav>
-    <div v-if="!summaryOnly" class="studio-shell" :class="{ 'run-mode': executionId, 'show-detail': panel==='detail' }" :inert="saving">
+    <div v-if="!summaryOnly && (!executionId || view==='graph')" class="studio-shell" :class="{ 'run-mode': executionId, 'show-detail': panel==='detail' }" :inert="saving">
       <aside v-if="!executionId" class="node-palette">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
         <button v-if="!parents.length" @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
@@ -582,7 +591,7 @@ onMounted(load)
         </tr></tbody>
       </table>
     </section>
-    <details v-if="executionId && !summaryOnly" class="execution-timeline" aria-label="执行时间线" :open="alerts.size > 0">
+    <details v-if="executionId && !summaryOnly && (view==='timeline'||view==='graph')" class="execution-timeline" aria-label="执行时间线" :open="view==='timeline'||alerts.size > 0">
       <summary>执行时间线 · {{ events.length }} 条记录</summary>
       <p v-for="[id, raw] in alerts" :key="id" role="alert">状态异常 · 事件 {{ id }} · {{ raw }}</p>
       <p v-if="!events.length">UNKNOWN · 暂无事件记录</p>

@@ -19,6 +19,38 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
+test('compare latest attempts without treating missing nodes as fixes', async ({ page }) => {
+  await page.route('**/1/executions', route => route.fulfill({ json:{code:200,data:[{id:9},{id:8}]} }))
+  await page.route('**/9/diagnostics', route => route.fulfill({ json:{code:200,data:{nodeRuns:[
+    {nodeId:'later',attempt:2,status:'completed'}, {nodeId:'later',attempt:1,status:'failed'},
+    {nodeId:'other',attempt:1,status:'failed'}, {nodeId:'extra',attempt:1,status:'failed'},
+  ]}} }))
+  await page.route('**/8/diagnostics', route => route.fulfill({ json:{code:200,data:{nodeRuns:
+    ['later','other','absent'].map(nodeId=>({nodeId,status:'failed',attempt:1}))}} }))
+  await page.goto('/console/workflows')
+  await page.getByRole('button',{name:'运行对比'}).click()
+  await page.getByLabel('基准运行').selectOption('8')
+  for(const text of ['已修复','持续失败','本次无记录','新增记录']) await expect(page.locator('.review')).toContainText(text)
+})
+
+test('trace respects summary and unknown cost; timeline switches back', async ({ page }) => {
+  await page.route('**/9/diagnostics', route => route.fulfill({json:{code:200,data:{nodeRuns:
+    ['a','b'].map(traceId=>({nodeId:traceId,status:'failed',traceId,attempt:1}))}}}))
+  await page.route('**/product/traces/*', route => route.fulfill({json:{code:200,data:{summaryOnly:route.request().url().endsWith('/a'),model:'model-test',total_cost:0,spans:[{id:1,span_type:'tool',duration_ms:23}]}}}))
+  await page.goto('/console/workflows')
+  await page.getByRole('button',{name:'Trace',exact:true}).click()
+  await page.locator('.review select').selectOption('a')
+  await expect(page.locator('.review')).toContainText('仅 Trace 摘要')
+  await expect(page.locator('.review')).not.toContainText('model-test')
+  await page.locator('.review select').selectOption('b')
+  await expect(page.locator('.review')).toContainText('23 ms')
+  await expect(page.locator('.review')).toContainText('估算成本 未知')
+  await page.getByRole('button',{name:'时间线',exact:true}).click()
+  await expect(page.getByText('UNKNOWN · 暂无事件记录')).toBeVisible()
+  await page.getByRole('button',{name:'流程图',exact:true}).click()
+  await expect(page.locator('.studio-shell')).toBeVisible()
+})
+
 test('highlights actual node identity and lists every failure', async ({ page }) => {
   await page.goto('/console/workflows')
   await expect(page.locator('[data-node-id="first"]')).toHaveClass(/completed/)
