@@ -62,7 +62,7 @@ jobs:
         working-directory: java-console
 
   python:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     services:
       redis:
         image: redis:7-alpine
