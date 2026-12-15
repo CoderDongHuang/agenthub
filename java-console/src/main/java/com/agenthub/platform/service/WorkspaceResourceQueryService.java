@@ -64,7 +64,24 @@ public class WorkspaceResourceQueryService {
 
     private Map<String, Object> normalizeExecution(Map<String, Object> row) {
         Map<String, Object> normalized = new LinkedHashMap<>(row);
-        normalized.put("result", parseJson(row.get("result")));
+        Object parsed = parseJson(row.get("result"));
+        if (parsed instanceof Map<?, ?> result) {
+            Map<String, Object> summary = new LinkedHashMap<>();
+            for (String key : List.of("workflowId", "workflowName", "status")) {
+                if (result.containsKey(key)) summary.put(key, result.get(key));
+            }
+            if (result.get("steps") instanceof List<?> steps) {
+                summary.put("steps", steps.stream().filter(Map.class::isInstance).map(item -> {
+                    Map<?, ?> step = (Map<?, ?>) item;
+                    Map<String, Object> safe = new LinkedHashMap<>();
+                    for (String key : List.of("nodeId", "type", "status", "agentId", "errorType", "timestamp", "attempt")) {
+                        if (step.containsKey(key)) safe.put(key, step.get(key));
+                    }
+                    return safe;
+                }).toList());
+            }
+            normalized.put("result", summary);
+        } else throw new IllegalArgumentException("Invalid execution result");
         normalized.put("executionId", row.get("id"));
         return normalized;
     }

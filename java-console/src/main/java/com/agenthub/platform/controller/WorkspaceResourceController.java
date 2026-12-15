@@ -13,6 +13,7 @@ import com.agenthub.platform.service.WebhookUrlValidator;
 import com.agenthub.platform.service.WorkspaceResourceQueryService;
 import com.agenthub.platform.dto.WorkspaceResourceRequest;
 import com.agenthub.workflow.service.WorkflowAutomationService;
+import com.agenthub.workflow.service.WorkflowDiagnosticsService;
 import jakarta.validation.Valid;
 import org.springframework.data.domain.Pageable;
 
@@ -33,17 +34,20 @@ public class WorkspaceResourceController {
     private final WebhookUrlValidator webhookUrlValidator;
     private final WorkspaceResourceQueryService queryService;
     private final WorkflowAutomationService workflowAutomation;
+    private final WorkflowDiagnosticsService workflowDiagnostics;
 
     public WorkspaceResourceController(JdbcTemplate jdbc, ObjectMapper objectMapper,
                                        CurrentUser currentUser, WebhookUrlValidator webhookUrlValidator,
                                        WorkspaceResourceQueryService queryService,
-                                       WorkflowAutomationService workflowAutomation) {
+                                       WorkflowAutomationService workflowAutomation,
+                                       WorkflowDiagnosticsService workflowDiagnostics) {
         this.jdbc = jdbc;
         this.objectMapper = objectMapper;
         this.currentUser = currentUser;
         this.webhookUrlValidator = webhookUrlValidator;
         this.queryService = queryService;
         this.workflowAutomation = workflowAutomation;
+        this.workflowDiagnostics = workflowDiagnostics;
     }
 
     @GetMapping("/{type}")
@@ -128,14 +132,29 @@ public class WorkspaceResourceController {
                 executionId, currentUser.tenantId(), currentUser.tenantId());
         if (rows.isEmpty()) return ApiResponse.error(404, "Execution not found");
         String action = text(body.get("action"));
+        String priorStatus = text(rows.getFirst().get("status"));
+        if ("approve".equals(action) || "reject".equals(action)) {
+            Map<String, Object> result = asMap(parseJson(rows.getFirst().get("result")));
+            Object rawSteps = result.get("steps");
+            boolean waiting = rawSteps instanceof List<?> steps && steps.stream().anyMatch(raw -> {
+                Map<String, Object> step = asMap(raw);
+                return "waiting_for_approval".equals(step.get("status")) && text(step.get("nodeId")).equals(text(body.get("nodeId")));
+            });
+            if (!"waiting_for_approval".equals(priorStatus) || !waiting)
+                return ApiResponse.error(409, "Execution is not waiting for approval at this node");
+        } else if ("retry".equals(action)) {
+            if (!"failed".equals(priorStatus) || !Boolean.TRUE.equals(body.get("confirmSideEffects")))
+                return ApiResponse.error(409, "Retry requires a failed execution and confirmSideEffects=true");
+        } else if (!Set.of("cancel", "fail").contains(action)) {
+            return ApiResponse.error(400, "Unsupported transition");
+        }
         String status = switch (action) {
-            case "complete_node" -> "queued";
             case "approve", "retry" -> "queued";
             case "reject", "fail" -> "failed";
             case "cancel" -> "cancelled";
             default -> throw new IllegalArgumentException("Unsupported transition: " + action);
         };
-        jdbc.update("UPDATE workspace_execution SET status=?, updated_at=NOW(), completed_at=" +
+        jdbc.update("UPDATE workspace_execution SET status=?, worker_id=NULL,lease_expires_at=NULL,next_attempt_at=NOW(),updated_at=NOW(), completed_at=" +
                         "CASE WHEN ? IN ('failed','cancelled') THEN NOW() ELSE NULL END WHERE id=?",
                 status, status, executionId);
         jdbc.update("INSERT INTO workflow_execution_event(execution_id,node_id,event_type,payload) VALUES (?,?,?,?::jsonb)",
@@ -147,6 +166,11 @@ public class WorkspaceResourceController {
     public ApiResponse<List<Map<String, Object>>> workflowExecutions(@PathVariable Long id, Pageable pageable) {
         getResource("workflow", id);
         return ApiResponse.ok(queryService.listExecutions(currentUser.tenantId(), id, pageable));
+    }
+
+    @GetMapping("/workflow/executions/{executionId}/diagnostics")
+    public ApiResponse<Map<String, Object>> workflowDiagnostics(@PathVariable Long executionId) {
+        return ApiResponse.ok(workflowDiagnostics.get(currentUser.tenantId(), executionId));
     }
 
     private Map<String, Object> normalizeExecution(Map<String, Object> row) {

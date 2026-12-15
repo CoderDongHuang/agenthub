@@ -169,8 +169,8 @@ public class WorkflowAutomationService {
     public Map<String, Object> enqueueManual(Long tenantId, Long userId, Long workflowId,
                                               Map<String, Object> input, String idempotencyKey) {
         Map<String, Object> workflow = requireWorkflow(tenantId, workflowId);
-        List<Map<String, Object>> nodes = mutableNodes(parseMap(workflow.get("config")).get("nodes"));
-        if (nodes.isEmpty()) throw new IllegalArgumentException("Workflow has no executable nodes");
+        Map<String, Object> definition = parseMap(workflow.get("config"));
+        new WorkflowGraph(definition);
         if (idempotencyKey != null && !idempotencyKey.isBlank()) {
             List<Map<String, Object>> existing = jdbc.queryForList(
                     "SELECT id,status,result::text AS result,started_at FROM workspace_execution " +
@@ -180,29 +180,29 @@ public class WorkflowAutomationService {
         }
         Long executionId = jdbc.queryForObject(
                 "INSERT INTO workspace_execution(resource_id,tenant_id,execution_type,status,result,input,current_step," +
-                        "idempotency_key,created_by) VALUES (?,?,'workflow_run','queued',?::jsonb,?::jsonb,0,?,?) RETURNING id",
+                        "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued',?::jsonb,?::jsonb,0,?,?,?::jsonb) RETURNING id",
                 Long.class, workflowId, tenantId,
                 json(Map.of("workflowId", workflowId, "workflowName", workflow.get("name"), "steps", List.of(), "status", "queued")),
-                json(input), idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey, userId);
+                json(input), idempotencyKey == null || idempotencyKey.isBlank() ? null : idempotencyKey, userId, json(definition));
         jdbc.update("INSERT INTO workflow_execution_event(execution_id,event_type,payload) VALUES (?,'queued',?::jsonb)",
-                executionId, json(Map.of("source", "manual", "input", input)));
+                executionId, json(Map.of("source", "manual")));
         return Map.of("executionId", executionId, "workflowId", workflowId, "status", "queued");
     }
 
     @Scheduled(fixedDelayString = "${agenthub.workflow.worker-interval-ms:2000}", initialDelay = 3000)
     public void processQueuedExecutions() {
         String workerId = UUID.randomUUID().toString();
-        jdbc.update("UPDATE workspace_execution SET status='retrying',worker_id=NULL,lease_expires_at=NULL," +
-                "next_attempt_at=NOW(),last_error='Worker lease expired',updated_at=NOW() " +
+        jdbc.update("UPDATE workspace_execution SET status='failed',worker_id=NULL,lease_expires_at=NULL," +
+                "completed_at=NOW(),last_error='Worker lease expired. Review side effects before manual retry.',updated_at=NOW() " +
                 "WHERE status='running' AND lease_expires_at<NOW()");
         List<Long> claimed = jdbc.queryForList("""
                 WITH candidates AS (
                     SELECT id FROM workspace_execution
                     WHERE status IN ('queued','retrying') AND next_attempt_at<=NOW()
-                    ORDER BY started_at FOR UPDATE SKIP LOCKED LIMIT 10
+                    ORDER BY started_at FOR UPDATE SKIP LOCKED LIMIT 1
                 )
                 UPDATE workspace_execution execution
-                SET status='running',worker_id=?,lease_expires_at=NOW()+INTERVAL '5 minutes',
+                SET status='running',worker_id=?,lease_expires_at=NOW()+INTERVAL '10 minutes',
                     attempt_count=attempt_count+1,updated_at=NOW()
                 FROM candidates WHERE execution.id=candidates.id RETURNING execution.id
                 """, Long.class, workerId);
@@ -218,8 +218,9 @@ public class WorkflowAutomationService {
     private void executeWorkflow(Long executionId, String workerId) {
         Map<String, Object> execution = jdbc.queryForMap("""
                 SELECT execution.id,execution.tenant_id,execution.created_by,execution.current_step,
-                       execution.input::text AS input,execution.result::text AS result,
-                       resource.id AS workflow_id,resource.name AS workflow_name,resource.config::text AS config
+                       execution.input::text AS input,execution.result::text AS result,execution.attempt_count,
+                       resource.id AS workflow_id,resource.name AS workflow_name,
+                       COALESCE(execution.definition_snapshot,resource.config)::text AS config
                 FROM workspace_execution execution JOIN workspace_resource resource ON resource.id=execution.resource_id
                 WHERE execution.id=? AND execution.worker_id=?
                 """, executionId, workerId);
@@ -227,28 +228,69 @@ public class WorkflowAutomationService {
         Map<String, Object> input = parseMap(execution.get("input"));
         Map<String, Object> result = parseMap(execution.get("result"));
         List<Map<String, Object>> steps = mutableNodes(result.get("steps"));
-        List<Map<String, Object>> nodes = mutableNodes(parseMap(execution.get("config")).get("nodes"));
-        int index = ((Number) execution.get("current_step")).intValue();
+        WorkflowGraph graph = new WorkflowGraph(parseMap(execution.get("config")));
+        List<Map<String, Object>> nodes = graph.nodes;
+        Map<String, Map<String, Object>> outputs = new LinkedHashMap<>();
+        for (Map<String, Object> prior : steps) {
+            if ("completed".equals(prior.get("status"))) outputs.put(text(prior.get("nodeId")), outputMap(prior.get("output")));
+        }
+        int index = 0;
+        boolean failedRun = false;
         for (; index < nodes.size(); index++) {
+            if (jdbc.update("UPDATE workspace_execution SET lease_expires_at=NOW()+INTERVAL '10 minutes' " +
+                    "WHERE id=? AND worker_id=? AND status='running'", executionId, workerId) == 0) return;
             Map<String, Object> node = nodes.get(index);
             String nodeId = text(node.getOrDefault("id", index + 1));
             String type = text(node.getOrDefault("type", "unknown"));
+            if (outputs.containsKey(nodeId)) continue;
+            if (!graph.active(nodeId, outputs)) {
+                Map<String, Object> skipped = step(node, index, "skipped", Map.of());
+                replaceStep(steps, index, skipped);
+                recordNode(executionId, node, execution, "skipped", null);
+                persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
+                continue;
+            }
             if ("approval".equals(type) && !approved(executionId, nodeId)) {
                 Map<String, Object> waiting = step(node, index, "waiting_for_approval", Map.of());
                 replaceStep(steps, index, waiting);
+                recordNode(executionId, node, execution, "waiting_for_approval", null);
                 persistResult(executionId, workerId, index, "waiting_for_approval", execution, steps, null);
                 event(executionId, nodeId, "waiting_for_approval", waiting);
                 return;
             }
             event(executionId, nodeId, "node_started", Map.of("type", type, "order", index + 1));
-            Object output = executeNode(executionId, tenantId, execution, input, node, 0);
+            Object output;
+            try {
+                recordNode(executionId, node, execution, "running", null);
+                Map<String, Object> nodeInput = graph.input(node, input, outputs);
+                output = executeNode(executionId, tenantId, execution, nodeInput, node, 0);
+            } catch (Exception exception) {
+                String errorType = errorType(exception, type);
+                Map<String, Object> failed = step(node, index, "failed", Map.of());
+                failed.put("executionId", executionId);
+                failed.put("agentId", node.get("agentId"));
+                failed.put("errorType", errorType);
+                failed.put("timestamp", java.time.Instant.now().toString());
+                failed.put("attempt", execution.get("attempt_count"));
+                failed.put("upstreamInputSource", node.getOrDefault("inputRefs", List.of()));
+                replaceStep(steps, index, failed);
+                recordNode(executionId, node, execution, "failed", errorType);
+                event(executionId, nodeId, "execution_error", failed);
+                failedRun = true;
+                persistResult(executionId, workerId, index, "running", execution, steps, "Node " + nodeId + " failed: " + errorType);
+                continue;
+            }
+            outputs.put(nodeId, outputMap(output));
             Map<String, Object> completed = step(node, index, "completed", output);
             replaceStep(steps, index, completed);
+            recordNode(executionId, node, execution, "completed", null);
             event(executionId, nodeId, "node_completed", completed);
             persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
         }
-        persistResult(executionId, workerId, nodes.size(), "completed", execution, steps, null);
-        event(executionId, "", "completed", Map.of("stepCount", nodes.size()));
+        String finalStatus = failedRun ? "failed" : "completed";
+        persistResult(executionId, workerId, nodes.size(), finalStatus, execution, steps,
+                failedRun ? "One or more nodes failed. See node diagnostics." : null);
+        event(executionId, "", finalStatus, Map.of("stepCount", nodes.size()));
     }
 
     private Object executeNode(Long executionId, long tenantId, Map<String, Object> execution,
@@ -256,7 +298,13 @@ public class WorkflowAutomationService {
         if (depth > 5) throw new IllegalStateException("Subflow nesting exceeds five levels");
         String type = text(node.getOrDefault("type", "unknown"));
         return switch (type) {
-            case "entry", "branch", "output" -> input;
+            case "entry", "output" -> input;
+            case "branch" -> {
+                Map<String, Object> condition = asMap(node.get("condition"));
+                String field = text(condition.get("field"));
+                if (!input.containsKey(field)) throw new WorkflowGraph.DependencyMissingException("Missing branch field " + field);
+                yield Map.of("branch", Objects.equals(input.get(field), condition.get("equals")), "result", input);
+            }
             case "agent" -> executeAgent(executionId, tenantId, execution, input, node);
             case "tool" -> executeTool(tenantId, input, node);
             case "subflow" -> executeSubflow(executionId, tenantId, execution, input, node, depth + 1);
@@ -267,14 +315,14 @@ public class WorkflowAutomationService {
 
     private String executeAgent(Long executionId, long tenantId, Map<String, Object> execution,
                                 Map<String, Object> input, Map<String, Object> node) {
-        long agentId = number(node.get("agentId"), number(input.get("agentId"), -1));
+        long agentId = number(node.get("agentId"), -1);
         if (agentId < 1) throw new IllegalArgumentException("Agent node requires agentId");
         Integer agents = jdbc.queryForObject("SELECT COUNT(*) FROM agent_definition WHERE id=? AND tenant_id=? AND status='published'",
                 Integer.class, agentId, tenantId);
         if (agents == null || agents == 0) throw new IllegalArgumentException("Published Agent not found in current tenant");
-        String message = text(node.get("prompt"));
-        if (message.isBlank()) message = text(input.get("message"));
+        String message = text(input.get("message"));
         if (message.isBlank()) message = json(input);
+        if (!text(node.get("prompt")).isBlank()) message = text(node.get("prompt")) + "\n\n" + message;
         StringBuilder reply = new StringBuilder();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         AtomicReference<String> runtimeError = new AtomicReference<>();
@@ -297,7 +345,10 @@ public class WorkflowAutomationService {
         if (toolName.isBlank()) toolName = text(node.get("detail"));
         if (toolName.isBlank()) throw new IllegalArgumentException("Tool node requires toolName");
         Map<String, Object> arguments = new LinkedHashMap<>(asMap(node.get("arguments")));
-        if (arguments.isEmpty()) arguments.putAll(asMap(input.get("arguments")));
+        if (arguments.isEmpty()) {
+            if (input.get("arguments") instanceof Map<?, ?>) arguments.putAll(asMap(input.get("arguments")));
+            else arguments.putAll(input);
+        }
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(runtimeUrl + "/internal/tools/execute"))
                     .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/json")
@@ -322,14 +373,18 @@ public class WorkflowAutomationService {
         long templateId = number(node.get("templateId"), -1);
         if (templateId < 1) throw new IllegalArgumentException("Subflow node requires templateId");
         Map<String, Object> template = getTemplate(tenantId, templateId);
-        List<Object> outputs = new ArrayList<>();
-        for (Map<String, Object> child : mutableNodes(asMap(template.get("config")).get("nodes"))) {
+        Map<String, Object> definition = asMap(template.get("config"));
+        WorkflowGraph graph = new WorkflowGraph(definition);
+        Map<String, Map<String, Object>> outputs = new LinkedHashMap<>();
+        for (Map<String, Object> child : graph.nodes) {
             if ("approval".equals(text(child.get("type")))) {
                 throw new IllegalStateException("Approval nodes in subflows must be promoted to the parent workflow");
             }
-            outputs.add(executeNode(executionId, tenantId, execution, input, child, depth));
+            String childId = text(child.get("id"));
+            if (graph.active(childId, outputs)) outputs.put(childId, outputMap(
+                    executeNode(executionId, tenantId, execution, graph.input(child, input, outputs), child, depth)));
         }
-        return outputs;
+        return Map.of("result", outputs);
     }
 
     private void persistResult(Long executionId, String workerId, int currentStep, String status,
@@ -348,13 +403,40 @@ public class WorkflowAutomationService {
     }
 
     private void failOrRetry(Long executionId, String workerId, Exception exception) {
-        String error = safe(exception);
-        jdbc.update("UPDATE workspace_execution SET status=CASE WHEN attempt_count>=max_attempts THEN 'failed' ELSE 'retrying' END," +
-                        "next_attempt_at=NOW()+(LEAST(300,POWER(2,attempt_count)*5)*INTERVAL '1 second'),last_error=?," +
-                        "worker_id=NULL,lease_expires_at=NULL,completed_at=CASE WHEN attempt_count>=max_attempts THEN NOW() ELSE NULL END," +
+        String error = "Workflow infrastructure failure: " + exception.getClass().getSimpleName();
+        jdbc.update("UPDATE workspace_execution SET status='failed',last_error=?," +
+                        "worker_id=NULL,lease_expires_at=NULL,completed_at=NOW()," +
                         "updated_at=NOW() WHERE id=? AND worker_id=?",
                 error, executionId, workerId);
-        event(executionId, "", "execution_error", Map.of("error", error));
+        event(executionId, "", "execution_error", Map.of("errorType", "UNKNOWN", "timestamp", java.time.Instant.now().toString(),
+                "missingFields", List.of("nodeId", "agentId")));
+    }
+
+    private Map<String, Object> outputMap(Object output) {
+        if (output instanceof Map<?, ?>) return asMap(output);
+        Map<String, Object> wrapped = new LinkedHashMap<>();
+        wrapped.put("result", output);
+        return wrapped;
+    }
+
+    static String errorType(Throwable exception, String nodeType) {
+        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
+            if (cause instanceof java.util.concurrent.TimeoutException || cause instanceof java.net.http.HttpTimeoutException)
+                return "TIMEOUT";
+            if (cause instanceof WorkflowGraph.DependencyMissingException) return "DEPENDENCY_MISSING";
+            if (cause instanceof IllegalArgumentException) return "VALIDATION_ERROR";
+            if (cause instanceof SecurityException) return "POLICY_REJECTED";
+        }
+        return "tool".equals(nodeType) ? "TOOL_ERROR" : "UNKNOWN";
+    }
+
+    private void recordNode(Long executionId, Map<String, Object> node, Map<String, Object> execution,
+                            String status, String errorType) {
+        jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,agent_id,status,error_type,attempt,upstream_input_source) " +
+                        "VALUES (?,?,?,?,?,?,?::jsonb) ON CONFLICT(execution_id,node_id,attempt) DO UPDATE " +
+                        "SET status=EXCLUDED.status,error_type=EXCLUDED.error_type,recorded_at=NOW()",
+                executionId, text(node.get("id")), longValue(node.get("agentId")), status, errorType,
+                intValue(execution.get("attempt_count"), 1), json(node.getOrDefault("inputRefs", List.of())));
     }
 
     private boolean approved(Long executionId, String nodeId) {
@@ -405,11 +487,13 @@ public class WorkflowAutomationService {
     private Map<String, Object> enqueue(Map<String, Object> trigger, Map<String, Object> payload, String source) {
         Long workflowId = ((Number) trigger.get("workflow_id")).longValue();
         Long tenantId = ((Number) trigger.get("tenant_id")).longValue();
+        Map<String, Object> definition = parseMap(requireWorkflow(tenantId, workflowId).get("config"));
+        new WorkflowGraph(definition);
         Long executionId = jdbc.queryForObject(
                 "INSERT INTO workspace_execution(resource_id,tenant_id,execution_type,status,result,input,current_step," +
-                        "idempotency_key,created_by) VALUES (?,?,'workflow_run','queued','{}'::jsonb,?::jsonb,0,?,NULL) RETURNING id",
-                Long.class, workflowId, tenantId, json(payload), source + ":" + trigger.get("id") + ":" + UUID.randomUUID());
-        Map<String, Object> event = Map.of("source", source, "triggerId", trigger.get("id"), "payload", payload);
+                        "idempotency_key,created_by,definition_snapshot) VALUES (?,?,'workflow_run','queued','{}'::jsonb,?::jsonb,0,?,NULL,?::jsonb) RETURNING id",
+                Long.class, workflowId, tenantId, json(payload), source + ":" + trigger.get("id") + ":" + UUID.randomUUID(), json(definition));
+        Map<String, Object> event = Map.of("source", source, "triggerId", trigger.get("id"));
         jdbc.update("INSERT INTO workflow_execution_event(execution_id,event_type,payload) VALUES (?,'trigger_received',?::jsonb)",
                 executionId, json(event));
         jdbc.update("UPDATE workflow_trigger SET last_run_at=NOW(),updated_at=NOW() WHERE id=?", trigger.get("id"));
