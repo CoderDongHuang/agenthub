@@ -116,6 +116,20 @@ class WorkflowPostgresTest {
             Long template = jdbc.queryForObject("INSERT INTO workflow_template(tenant_id,template_key,name,config) VALUES (7,'nested','nested',?::jsonb) RETURNING id", Long.class, mapper.writeValueAsString(childDefinition));
             Map<String, Object> nested = Map.of("nodes", List.of(Map.of("id", "sub", "type", "subflow", "templateId", template)));
             jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(nested), workflow);
+            var siblings = List.of("a", "b", "c").stream().map(id -> Map.of("id", id, "type", "agent", "agentId", agent)).toList();
+            jdbc.update("UPDATE workflow_template SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(Map.of("nodes", siblings, "edges", List.of())), template);
+            var gate = new java.util.concurrent.CountDownLatch(3);
+            doAnswer(call -> {
+                gate.countDown();
+                if (!gate.await(8, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("Nested agents ran serially");
+                throw new IllegalArgumentException("Injected failure");
+            }).when(injection).check(startsWith("sub/"));
+            long parallel = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "nested-parallel").get("executionId")).longValue();
+            service.processQueuedExecutions();
+            assertEquals(3, jdbc.queryForObject("SELECT count(*) FROM workflow_node_run WHERE execution_id=? AND agent_id=? AND status='failed' AND error_type='VALIDATION_ERROR'", Integer.class, parallel, agent));
+            verifyNoInteractions(runtime);
+            reset(injection);
+            jdbc.update("UPDATE workflow_template SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(childDefinition), template);
             long frozen = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of("message", "test"), "frozen").get("executionId")).longValue();
             jdbc.update("UPDATE agent_definition SET model='changed-model',system_prompt='changed' WHERE id=?", agent);
             jdbc.update("UPDATE workflow_template SET config='{}'::jsonb WHERE id=?", template);

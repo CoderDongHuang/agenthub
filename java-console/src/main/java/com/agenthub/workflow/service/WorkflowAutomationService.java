@@ -266,6 +266,7 @@ public class WorkflowAutomationService {
                 }
             }
         }
+        var permits = new java.util.concurrent.Semaphore(8, true);
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, nodes.size()))) {
         while (settled.size() < nodes.size()) {
             if (jdbc.update("UPDATE workspace_execution SET lease_expires_at=NOW()+INTERVAL '10 minutes' " +
@@ -318,7 +319,7 @@ public class WorkflowAutomationService {
             }
             Map<String, Map<String, Object>> available = new LinkedHashMap<>(outputs);
             int order = index;
-            futures.add(pool.submit(() -> runNode(executionId, tenantId, execution, input, graph, node, order, available)));
+            futures.add(pool.submit(() -> runNode(executionId, tenantId, execution, input, graph, node, order, available, "", 0, permits)));
             }
             for (var future : futures) {
                 NodeResult nodeResult;
@@ -347,20 +348,31 @@ public class WorkflowAutomationService {
 
     private NodeResult runNode(Long executionId, long tenantId, Map<String, Object> execution,
                                Map<String, Object> input, WorkflowGraph graph, Map<String, Object> node,
-                               int index, Map<String, Map<String, Object>> outputs) {
+                               int index, Map<String, Map<String, Object>> outputs, String parent, int depth,
+                               java.util.concurrent.Semaphore permits) {
+            Map<String, Object> local = node;
+            if (!parent.isEmpty()) node = scopedNode(local, parent);
             String nodeId = text(node.get("id"));
             String type = text(node.getOrDefault("type", "unknown"));
             int firstAttempt = jdbc.queryForObject("SELECT COALESCE(MAX(attempt),0)+1 FROM workflow_node_run WHERE execution_id=? AND node_id=?", Integer.class, executionId, nodeId);
             for (int retry = 0; retry < 3; retry++) {
             Map<String, Object> attemptExecution = new LinkedHashMap<>(execution);
             attemptExecution.put("attempt_count", firstAttempt + retry);
-            event(executionId, nodeId, "node_started", Map.of("type", type, "order", index + 1));
+            event(executionId, nodeId, "node_started", parent.isEmpty() ? Map.of("type", type, "order", index + 1)
+                    : Map.of("type", type, "order", index + 1, "parentNodeId", parent));
             Object output;
             try {
                 recordNode(executionId, node, attemptExecution, "running", null);
-                failureInjection.check(nodeId);
-                Map<String, Object> nodeInput = graph.input(node, input, outputs);
-                output = executeNode(executionId, tenantId, attemptExecution, nodeInput, node, 0);
+                // Coordinators must not hold a permit while waiting for their descendants.
+                boolean leaf = !"subflow".equals(type);
+                if (leaf) permits.acquire();
+                try {
+                    failureInjection.check(nodeId);
+                    Map<String, Object> nodeInput = graph.input(local, input, outputs);
+                    output = executeNode(executionId, tenantId, attemptExecution, nodeInput, node, depth, permits);
+                } finally {
+                    if (leaf) permits.release();
+                }
                 completeNode(executionId, node, attemptExecution, output);
             } catch (Exception exception) {
                 String errorType = errorType(exception, type);
@@ -389,7 +401,7 @@ public class WorkflowAutomationService {
     }
 
     private Object executeNode(Long executionId, long tenantId, Map<String, Object> execution,
-                               Map<String, Object> input, Map<String, Object> node, int depth) {
+                               Map<String, Object> input, Map<String, Object> node, int depth, java.util.concurrent.Semaphore permits) {
         if (depth > 5) throw new IllegalStateException("Subflow nesting exceeds five levels");
         String type = text(node.getOrDefault("type", "unknown"));
         return switch (type) {
@@ -402,7 +414,7 @@ public class WorkflowAutomationService {
             }
             case "agent" -> executeAgent(executionId, tenantId, execution, input, node);
             case "tool" -> executeTool(tenantId, input, node, reserveDispatch(executionId, execution, node));
-            case "subflow" -> executeSubflow(executionId, tenantId, execution, input, node, depth + 1);
+            case "subflow" -> executeSubflow(executionId, tenantId, execution, input, node, depth + 1, permits);
             case "approval" -> Map.of("approved", true);
             default -> throw new IllegalArgumentException("Unsupported workflow node type: " + type);
         };
@@ -517,55 +529,53 @@ public class WorkflowAutomationService {
         }
     }
 
+    private Map<String, Object> scopedNode(Map<String, Object> child, String parent) {
+        Map<String, Object> tracked = new LinkedHashMap<>(child);
+        tracked.put("id", parent + "/" + child.get("id"));
+        tracked.put("inputRefs", WorkflowGraph.maps(child.get("inputRefs")).stream().map(ref ->
+                Map.of("fromNodeId", parent + "/" + ref.get("fromNodeId"), "outputKey", ref.get("outputKey"))).toList());
+        return tracked;
+    }
+
     private Object executeSubflow(Long executionId, long tenantId, Map<String, Object> execution,
-                                  Map<String, Object> input, Map<String, Object> node, int depth) {
+                                  Map<String, Object> input, Map<String, Object> node, int depth, java.util.concurrent.Semaphore permits) {
         long templateId = number(node.get("templateId"), -1);
         if (templateId < 1) throw new IllegalArgumentException("Subflow node requires templateId");
         Map<String, Object> definition = asMap(node.get("subflowSnapshot"));
         if (definition.isEmpty()) throw new WorkflowGraph.DependencyMissingException("Subflow snapshot is missing. Create a new execution.");
         WorkflowGraph graph = new WorkflowGraph(definition);
         Map<String, Map<String, Object>> outputs = new LinkedHashMap<>();
-        for (Map<String, Object> child : graph.nodes) {
-            if ("approval".equals(text(child.get("type")))) {
-                throw new IllegalStateException("Approval nodes in subflows must be promoted to the parent workflow");
-            }
-            String childId = text(child.get("id"));
-            Map<String, Object> tracked = new LinkedHashMap<>(child);
-            tracked.put("id", text(node.get("id")) + "/" + childId);
-            tracked.put("inputRefs", WorkflowGraph.maps(child.get("inputRefs")).stream().map(ref ->
-                    Map.of("fromNodeId", text(node.get("id")) + "/" + text(ref.get("fromNodeId")), "outputKey", ref.get("outputKey"))).toList());
-            List<Map<String, Object>> saved = jdbc.queryForList(
-                    "SELECT artifact::text AS artifact FROM workflow_node_run WHERE execution_id=? AND node_id=? " +
-                            "AND status='completed' AND artifact IS NOT NULL ORDER BY attempt DESC LIMIT 1",
-                    executionId, text(tracked.get("id")));
-            if (!saved.isEmpty()) {
-                outputs.put(childId, parseMap(saved.getFirst().get("artifact")));
-                continue;
-            }
-            if (!graph.active(childId, outputs)) {
-                recordNode(executionId, tracked, execution, "skipped", null);
-                continue;
-            }
-            recordNode(executionId, tracked, execution, "running", null);
-            event(executionId, text(tracked.get("id")), "node_started", Map.of("type", text(child.get("type")), "parentNodeId", text(node.get("id"))));
-            try {
-                failureInjection.check(text(tracked.get("id")));
-                Object output = executeNode(executionId, tenantId, execution, graph.input(child, input, outputs), tracked, depth);
-                outputs.put(childId, outputMap(output));
-                completeNode(executionId, tracked, execution, output);
-                event(executionId, text(tracked.get("id")), "node_completed", Map.of());
-            } catch (Exception exception) {
-                String error = errorType(exception, text(child.get("type")));
-                recordNode(executionId, tracked, execution, "failed", error);
-                Map<String, Object> detail = new LinkedHashMap<>();
-                detail.put("nodeId", tracked.get("id"));
-                detail.put("agentId", child.get("agentId"));
-                detail.put("errorType", error);
-                detail.put("timestamp", java.time.Instant.now().toString());
-                event(executionId, text(tracked.get("id")), "execution_error", detail);
-                throw new IllegalStateException("Subflow node failed", exception);
+        String parent = text(node.get("id"));
+        Set<String> settled = new HashSet<>();
+        boolean failed = false;
+        if (graph.nodes.stream().anyMatch(child -> "approval".equals(child.get("type"))))
+            throw new IllegalStateException("Approval nodes must be promoted to the parent workflow");
+        try (var pool = java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor()) {
+            while (settled.size() < graph.nodes.size()) {
+                var ready = graph.nodes.stream().filter(child -> !settled.contains(text(child.get("id")))
+                        && settled.containsAll(graph.dependencies(text(child.get("id"))))).limit(8).toList();
+                if (ready.isEmpty()) throw new IllegalStateException("Subflow cannot advance");
+                var available = Map.copyOf(outputs);
+                var batch = new LinkedHashMap<String, java.util.concurrent.CompletableFuture<NodeResult>>();
+                for (var child : ready) {
+                    String id = text(child.get("id"));
+                    var tracked = scopedNode(child, parent);
+                    var saved = jdbc.queryForList("SELECT artifact::text AS artifact FROM workflow_node_run WHERE execution_id=? AND node_id=? " +
+                            "AND status='completed' AND artifact IS NOT NULL ORDER BY attempt DESC LIMIT 1", executionId, tracked.get("id"));
+                    if (!saved.isEmpty()) outputs.put(id, parseMap(saved.getFirst().get("artifact")));
+                    else if (!graph.active(id, available)) recordNode(executionId, tracked, execution, "skipped", null);
+                    else batch.put(id, java.util.concurrent.CompletableFuture.supplyAsync(() -> runNode(executionId, tenantId,
+                            execution, input, graph, child, graph.nodes.indexOf(child), available, parent, depth, permits), pool));
+                    settled.add(id);
+                }
+                for (var item : batch.entrySet()) {
+                    NodeResult result = item.getValue().join();
+                    if (result.failed()) failed = true;
+                    else outputs.put(item.getKey(), outputMap(result.output()));
+                }
             }
         }
+        if (failed) throw new IllegalStateException("Subflow node failed");
         return Map.of("result", outputs);
     }
 
