@@ -2,7 +2,7 @@
 
 AgentMesh 是面向企业团队的 AI Agent 控制平面：集中管理 Agent、模型、工具、知识库、工作流、审批、审计和协作渠道。仓库同时包含可独立扩展的 Java 管理面、Python 执行面和 Vue 控制台。
 
-> 当前定位为 Alpha / MVP+。本轮验证覆盖真实 PostgreSQL 工作流、Java/Python 回归和隔离浏览器测试。完整工作流 Trace、Agent 版本冻结、工具副作用策略与诊断内容分级授权仍需完善，尚未达到生产交付标准。
+> 当前定位为可诊断的 Agent 协作 Alpha / MVP+，优先用于客服工单整理、材料分析和人工复核。本轮验证覆盖真实 PostgreSQL 工作流、Java/Python 回归和隔离浏览器测试。已提供 Agent/子流程快照、节点 Trace 关联和工具副作用声明。真正节点并行、自动安全恢复、授权内容采集及生产环境验收仍需完善，尚未达到生产交付标准。
 
 ## 先从这些场景开始
 
@@ -17,7 +17,8 @@ AgentMesh 是面向企业团队的 AI Agent 控制平面：集中管理 Agent、
 ## 核心能力
 
 - Agent 生命周期：草稿、模型能力校验、发布、对话、停用与用量统计。
-- 工作流基础闭环支持依赖图排序、显式产物引用、条件分支、审批暂停、定义快照和节点诊断。节点顺序执行，自动失败重试已关闭，人工重试需要确认副作用。
+- 工作流基础闭环支持依赖图排序、显式产物引用、条件分支、人工审批、Agent/子流程快照、历史只读画布、事件因果关系和节点 Trace 关联。节点顺序执行，人工重试需要权限和副作用确认，成功子节点复用持久化产物。
+- 工具副作用支持 NONE、IDEMPOTENT 和 NON_IDEMPOTENT，未声明时按 NON_IDEMPOTENT 处理。自动失败重试保持关闭，Trace 默认不采集输入输出原文。
 - RAG 与多模态：文档解析、pgvector 检索、增量索引任务、图片/音频/视频语义提取。
 - 安全治理：多租户隔离、RBAC、审批卡点、护栏、审计、KMS、API Key/HMAC 和配置诊断。
 - 协作渠道：钉钉 Stream、飞书和企业微信；外部账号通过持久化绑定路由到租户与 Agent。
@@ -91,7 +92,7 @@ cd ..
 .\python-engine\.venv\Scripts\python.exe scripts\verify_redis_sessions.py
 ```
 
-`npm run test:e2e` 包含真实服务验收与隔离接口验收。Windows 使用系统 Microsoft Edge，Linux/macOS 使用 Playwright Chromium。仅运行不依赖后端的诊断页面验收可使用 `npx playwright test e2e/workflow-diagnostics.spec.ts`，其他真实服务用例需要三端和数据服务启动。
+`npm run test:e2e` 包含真实服务验收与隔离接口验收。Windows 使用系统 Microsoft Edge，Linux/macOS 使用 Playwright Chromium。仅运行不依赖后端的诊断页面验收可使用 `npx playwright test e2e/workflow-diagnostics.spec.ts e2e/dashboard-status.spec.ts`，其他真实服务用例需要三端和数据服务启动。
 
 ## 文档
 

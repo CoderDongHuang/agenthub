@@ -67,7 +67,7 @@ npm run dev -- --host 127.0.0.1
 1. 登录后打开“流程编排”，点击“新建流程”。默认创建“工单输入交接”，包含 request 和 result 两个节点。
 2. 在“业务输入”填入“客户反馈订单延迟，请整理处理请求”。选择 result 节点，其输入引用为下方 JSON。
 3. 点击“保存草稿”，然后点击“运行流程”。成功判据为最近执行状态 completed，两个节点均为完成状态，失败节点数量为 0。
-4. 选择执行记录可重新查看节点状态，选择节点可查看状态、尝试和上游来源。
+4. 选择执行记录可查看当次快照的只读画布、输入依赖虚线、失败影响范围和事件时间线。选择节点可查看状态、尝试、上游来源，以及 Agent 版本、模型和 Trace ID。点击“编辑定义”返回当前草稿。
 
 ```json
 [{ "fromNodeId": "request", "outputKey": "message" }]
@@ -98,11 +98,11 @@ mvn spring-boot:run -Dspring-boot.run.profiles=test -Dspring-boot.run.arguments=
 3. 选择 result，检查时间、尝试和 upstreamInputSource。注入发生在解析输入和调用 Agent/工具之前，指定节点不会发起外部调用。
 4. 删除注入参数并重启 Java，创建一次新的执行。预期 completed，旧执行失败记录仍可查询，新执行失败数为 0。
 
-支持 TIMEOUT、DEPENDENCY_MISSING、VALIDATION_ERROR 和 POLICY_REJECTED。必须显式启用且全部 active profile 都属于 dev/test。空 profile、prod、production 或 dev 与 prod 混合均会拒绝启用。子流程内部节点当前不支持指定注入。
+支持 TIMEOUT、DEPENDENCY_MISSING、VALIDATION_ERROR 和 POLICY_REJECTED。必须显式启用且全部 active profile 都属于 dev/test。空 profile、prod、production 或 dev 与 prod 混合均会拒绝启用。子流程内部节点使用 parent/child 路径指定注入，嵌套审批必须提升到顶层流程。
 
 ## 多节点失败回归
 
-WorkflowPostgresTest 创建隔离 schema，应用全部 Flyway 迁移，执行一次成功交接和三个独立节点的顺序失败，并验证全部诊断与租户隔离，最终删除 schema。它模拟运行时，不调用付费模型。
+WorkflowPostgresTest 创建隔离 schema，应用全部 26 个 Flyway 迁移，验证成功交接、三个独立节点顺序失败、递归快照、Trace 关联、子流程产物恢复、副作用策略和租户隔离，最终删除 schema。另有 24 次并发事件写入验证连续唯一序号，这项检查不代表节点并行执行。测试模拟运行时，不调用付费模型。
 
 在独立的 pgvector PostgreSQL 测试数据库上运行，账号需要创建和删除 schema 的权限。
 
@@ -121,7 +121,7 @@ Linux/macOS 使用 export 设置相同的三个环境变量。未设置 WORKFLOW
 ```powershell
 cd web-ui
 $env:E2E_BASE_URL='http://127.0.0.1:5173'
-npx playwright test e2e/workflow-diagnostics.spec.ts
+npx playwright test e2e/workflow-diagnostics.spec.ts e2e/dashboard-status.spec.ts
 ```
 
 Linux/macOS 首次执行 npx playwright install chromium 并用 export E2E_BASE_URL=http://127.0.0.1:5173 设置地址。CI 会启动专用 Web 服务、安装 Chromium 并运行此套用例。
@@ -134,17 +134,29 @@ Linux/macOS 首次执行 npx playwright install chromium 并用 export E2E_BASE_
 | DEPENDENCY_MISSING | 检查 inputRefs 的节点 ID、outputKey、上游状态与分支条件 |
 | UNKNOWN 与 missingFields | 说明诊断证据不完整，检查工作进程和数据库记录，不能推断节点已成功 |
 | TIMEOUT 或 TOOL_ERROR | 核对运行时、供应商和外部系统，确认是否已有副作用后再决定重试 |
-| waiting_for_approval | 通过 transition API 对实际等待的 nodeId 执行 approve 或 reject，页面尚无审批按钮 |
+| waiting_for_approval | 在执行操作区对实际等待的节点点击“批准”或“拒绝”，处理后点击“刷新执行” |
 | worker 租约过期 | 执行标记 failed，人工核对外部动作，再决定是否重试 |
 
-人工恢复通过 POST /api/workspace/workflow/executions/{executionId}/transition，沿用登录 Cookie 和 CSRF 防护。retry 仅接受 failed 执行，并要求 confirmSideEffects=true。已完成节点会复用已持久化产物，失败与跳过节点重新判断。当前仍是执行级人工恢复，需要权限和业务核对。不要绕过 API 直接更新数据库状态。
+失败执行的操作区提供“重试执行”。先核对外部动作是否已经发生，再勾选副作用确认框并提交。成功后点击“刷新执行”查看后台结果。审批、拒绝、取消和重试仅允许执行发起者、流程所有者或同租户管理员操作。
+
+API 为 POST /api/workspace/workflow/executions/{executionId}/transition，沿用登录 Cookie 和 CSRF 防护。retry 仅接受 failed 执行，并要求 confirmSideEffects=true。顶层和子流程成功节点会复用已持久化产物，失败与跳过节点重新判断。产物保存是流程恢复所需的内部状态，诊断接口不会返回产物。无法确认的崩溃结果仍可能存在外部副作用，人工确认不能提供 exactly-once 保证。不要绕过 API 直接更新数据库状态。
+
+## 记录与隐私
+
+运行入队时递归冻结已发布 Agent 的版本、模型配置和子流程定义。后续修改不影响排队执行，Agent 被停用仍会阻止执行。历史快照缺失时画布显示 UNKNOWN，不使用当前草稿补造历史。
+
+节点运行记录保存 Agent/版本/模型、Trace ID、副作用声明和上游来源。每次事件有独立 sequence、parentEventId 和 causationId，完整控制和输入依赖另行保存。sequence 表示展示顺序，单个 causationId 只标识直接关联事件，完整依赖需要结合依赖记录判断。
+
+Trace 默认不保存输入输出全文，旧 span 的原文也不会由详情接口返回。工具日志不记录完整参数和异常消息。当前尚未开放显式授权的内容采集模式，也未证明审计、会话及其他产品模块均完成敏感数据治理。
+
+工作流 Agent Trace 记录总体耗时、工具调用和首个 TEXT 响应延迟，后者不是供应商原生首 token 指标。当前工作流 token/cost 的 0 为未采集占位，不能用于计费或断言调用免费。模型内部重试、取消及 provider error 尚未完整贯通。
+
+工具开发者通过 AgentTool.side_effect 或 @tool(side_effect=...) 声明 NONE、IDEMPOTENT、NON_IDEMPOTENT。Python 同步到 Java 注册表，入队时冻结为节点诊断字段，调用者在流程定义中伪造的声明会被覆盖。未注册、Agent、子流程和未声明工具按 NON_IDEMPOTENT 处理，计算器和日期工具声明 NONE。当前三种声明均不会触发自动失败重试。
 
 ## 当前边界
 
 - 节点顺序执行，多个独立失败可全部记录。真正的并行失败验收属于 planned。
-- 定义快照已保存顶层工作流，Agent 版本、模型路由和子流程完整冻结仍属 planned。
-- 工作流与完整模型/工具 Trace 的关联、事件因果标识和细粒度节点重试仍属 planned。
-- 自动失败重试已关闭。工具副作用声明与幂等键尚未完整贯通，不能承诺自动恢复的业务安全性。
-- 工作流诊断和执行列表不返回原始产物。整个 Trace 产品的角色分级、采集授权、字段脱敏仍需完善。
-- 旧执行使用当前工作流画布匹配节点 ID，历史定义更改后可能无法完整还原画布，需结合数据库快照复核。
+- 顶层历史画布来自当次快照，子流程内部节点目前在诊断列表展示，嵌套画布展开与完整分支编辑器属于 planned。
+- 自动节点重试、端到端幂等键和完整供应商遥测仍属 planned。副作用声明不构成外部执行 exactly-once 保证。
+- 工作流诊断和执行列表不返回原始产物。显式授权采集、角色分级内容诊断、存储保留策略仍需完善。
 - 本轮浏览器测试使用隔离接口，未验证真实付费模型、生产渠道或公网基础设施。
