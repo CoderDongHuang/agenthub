@@ -36,6 +36,9 @@ class WorkflowPostgresTest {
             UUID unknown = traces.start(7L, "unknown", 1L, null, "demo", "test", "private");
             traces.finish(unknown, "failed", Map.of("cancelled", "true", "provider_error", "private"), 5, null);
             var missing = traces.get(7L, unknown);
+            var observed = com.agenthub.platform.service.PlatformOverviewService.observations(jdbc, 7L);
+            assertEquals(List.of(Map.of("kind", "model", "samples", 1L, "failed", 0L)), observed.get("calls"));
+            assertEquals(List.of(), com.agenthub.platform.service.PlatformOverviewService.observations(jdbc, 8L).get("calls"));
             assertNull(missing.get("total_cost"));
             assertNull(missing.get("input_tokens"));
             assertNull(missing.get("provider_error_type"));

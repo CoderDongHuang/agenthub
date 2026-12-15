@@ -10,7 +10,6 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.RestClient;
 
-import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -53,10 +52,32 @@ public class PlatformOverviewService {
         overview.put("governance", governanceMetrics());
         overview.put("usage", usageMetrics());
         overview.put("runtime", runtimeSnapshot());
+        overview.put("observations", observations(jdbcTemplate, currentUser.tenantId()));
         overview.put("recentActivity", auditLogRepository
                 .findByTenantIdOrderByCreatedAtDesc(currentUser.tenantId(), Pageable.ofSize(8))
-                .getContent());
+                .getContent().stream().map(event -> Map.of("id", event.getId(), "eventType", event.getEventType(),
+                        "createdAt", event.getCreatedAt(), "result", java.util.Objects.toString(event.getResult(), "unknown"))).toList());
         return overview;
+    }
+
+    public static Map<String,Object> observations(JdbcTemplate jdbc, long tenant) {
+        var counts = jdbc.queryForMap("""
+                SELECT count(*) FILTER (WHERE e.status IN ('failed','partial_failed')
+                  AND e.completed_at >= now() - interval '24 hours') AS failed,
+                  count(*) FILTER (WHERE e.status='running') AS running,
+                  count(*) FILTER (WHERE e.status='waiting_for_approval') AS waiting
+                FROM workspace_execution e JOIN workspace_resource r ON r.id=e.resource_id AND r.tenant_id=e.tenant_id
+                WHERE e.tenant_id=? AND r.resource_type='workflow'
+                """, tenant);
+        counts.put("calls", jdbc.queryForList("""
+                SELECT s.span_type AS kind, count(*) AS samples,
+                       count(*) FILTER (WHERE s.status='failed') AS failed
+                FROM execution_span s JOIN execution_trace t ON s.trace_id=t.trace_id
+                WHERE t.tenant_id=? AND s.completed_at >= now() - interval '24 hours'
+                  AND s.span_type IN ('model','tool') AND s.status IN ('completed','success','failed')
+                GROUP BY s.span_type ORDER BY s.span_type
+                """, tenant));
+        return counts;
     }
 
     private Map<String, Object> agentMetrics() {
@@ -83,14 +104,17 @@ public class PlatformOverviewService {
         Map<String, Object> metrics = new LinkedHashMap<>();
         Map<String, Object> monthly = jdbcTemplate.queryForMap(
                 "SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens, " +
-                "COALESCE(SUM(output_tokens), 0) AS output_tokens, " +
-                "COALESCE(SUM(cost), 0) AS cost " +
+                "COALESCE(SUM(output_tokens), 0) AS output_tokens " +
                 "FROM token_usage WHERE tenant_id = ? AND created_at >= date_trunc('month', NOW())",
                 currentUser.tenantId()
         );
         metrics.put("monthlyInputTokens", monthly.get("input_tokens"));
         metrics.put("monthlyOutputTokens", monthly.get("output_tokens"));
-        metrics.put("monthlyCost", monthly.getOrDefault("cost", BigDecimal.ZERO));
+        metrics.put("traceEstimate", jdbcTemplate.queryForMap("""
+                SELECT sum(total_cost) AS usd, count(total_cost) AS samples FROM execution_trace
+                WHERE tenant_id=? AND started_at>=date_trunc('month',now())
+                AND usage_source='provider' AND cost_source='estimated_usd'
+                """, currentUser.tenantId()));
         metrics.put("last7Days", jdbcTemplate.queryForList(
                 "SELECT TO_CHAR(created_at::date, 'MM-DD') AS day, " +
                 "SUM(input_tokens + output_tokens) AS tokens, SUM(cost) AS cost " +

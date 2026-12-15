@@ -21,17 +21,17 @@ const overview = ref<any>({
 const tokenSeries = computed(() => {
   const incoming = overview.value.usage?.last7Days || []
   if (incoming.length) return incoming
-  return ['D-6', 'D-5', 'D-4', 'D-3', 'D-2', 'D-1', 'TODAY'].map(day => ({ day, tokens: 0, cost: 0 }))
+  return []
 })
 
 const maxTokens = computed(() => Math.max(1, ...tokenSeries.value.map((item: any) => Number(item.tokens || 0))))
 const runtimeUp = computed(() => overview.value.runtime?.status === 'UP')
 
 const metricItems = computed(() => [
-  { key: 'agents', label: 'Agent 总数', value: overview.value.agents?.total || 0, note: `${overview.value.agents?.published || 0} 个已发布`, icon: Operation },
-  { key: 'approvals', label: '待审批', value: overview.value.governance?.pendingApprovals || 0, note: '需要人工处理', icon: CircleCheck },
-  { key: 'tools', label: '工具资产', value: overview.value.governance?.tools || 0, note: `${overview.value.governance?.highRiskTools || 0} 个高风险`, icon: Tools },
-  { key: 'cost', label: '本月成本', value: formatCurrency(overview.value.usage?.monthlyCost), note: `${formatNumber(totalTokens.value)} tokens`, icon: Document },
+  { key: 'failed', label: '失败工作流', value: overview.value.observations?.failed ?? '未知', note: '近 24 小时结束', icon: Operation },
+  { key: 'approvals', label: '待审批', value: overview.value.governance?.pendingApprovals ?? '未知', note: '审批中心', icon: CircleCheck },
+  { key: 'waiting', label: '工作流等待审批', value: overview.value.observations?.waiting ?? '未知', note: '当前等待', icon: Tools },
+  { key: 'running', label: '运行中', value: overview.value.observations?.running ?? '未知', note: '当前工作流', icon: Document },
 ])
 
 const totalTokens = computed(() => Number(overview.value.usage?.monthlyInputTokens || 0) + Number(overview.value.usage?.monthlyOutputTokens || 0))
@@ -47,8 +47,13 @@ function formatNumber(value: unknown) {
   return new Intl.NumberFormat(locale.value, { notation: 'compact', maximumFractionDigits: 1 }).format(Number(value || 0))
 }
 
+function callSummary(kind: string) {
+  const row = overview.value.observations?.calls?.find((item: {kind:string}) => item.kind === kind)
+  return row?.samples > 0 && row.failed != null ? `${row.samples} 次调用，${row.failed} 次失败` : '数据尚不可用'
+}
+
 function formatCurrency(value: unknown) {
-  return `¥${Number(value || 0).toFixed(2)}`
+  return value == null ? '未知' : `估算 ${Number(value).toFixed(8)} USD`
 }
 
 function formatTime(value?: string) {
@@ -91,21 +96,23 @@ onMounted(fetchOverview)
     </section>
 
     <section class="metric-grid">
-      <article v-for="metric in metricItems" :key="metric.key"><div class="metric-top"><span>{{ metric.label }}</span><el-icon><component :is="metric.icon" /></el-icon></div><strong>{{ metric.value }}</strong><small>{{ metric.note }}</small></article>
+      <article v-for="metric in metricItems" :key="metric.key"><div class="metric-top"><router-link :to="metric.key==='approvals'?'/console/approvals':'/console/workflows'">{{ metric.label }}</router-link><el-icon><component :is="metric.icon" /></el-icon></div><strong>{{ metric.value }}</strong><small>{{ metric.note }}</small></article>
     </section>
 
     <div class="operations-grid">
       <section class="usage-panel">
         <div class="panel-head"><div><span>最近 7 天</span><h2>Token 使用趋势</h2></div><strong>{{ formatNumber(totalTokens) }}<small>本月 Token</small></strong></div>
-        <div class="token-chart">
+        <p v-if="!tokenSeries.length">数据尚不可用</p>
+        <div v-else class="token-chart">
           <div v-for="item in tokenSeries" :key="item.day" class="chart-column"><span>{{ formatNumber(item.tokens) }}</span><div><i :style="{ height: `${Math.max(4, Number(item.tokens || 0) / maxTokens * 100)}%` }" /></div><small>{{ item.day }}</small></div>
         </div>
-        <div class="usage-foot"><span>输入 {{ formatNumber(overview.usage?.monthlyInputTokens) }}</span><span>输出 {{ formatNumber(overview.usage?.monthlyOutputTokens) }}</span><span>成本 {{ formatCurrency(overview.usage?.monthlyCost) }}</span></div>
+        <div class="usage-foot"><span>输入 {{ formatNumber(overview.usage?.monthlyInputTokens) }}</span><span>输出 {{ formatNumber(overview.usage?.monthlyOutputTokens) }}</span><span>本月可计价 Trace（{{ overview.usage?.traceEstimate?.samples ?? '未知' }} 条） {{ formatCurrency(overview.usage?.traceEstimate?.usd) }}</span></div>
       </section>
 
       <section class="runtime-panel">
-        <div class="panel-head"><div><span>运行能力</span><h2>执行引擎</h2></div><b :class="['runtime-badge', { up: runtimeUp }]">{{ overview.runtime?.status || 'DOWN' }}</b></div>
-        <p>模型 / 工具健康：数据尚不可用</p>
+        <div class="panel-head"><div><span>运行能力</span><h2>执行引擎</h2></div><b :class="['runtime-badge', { up: runtimeUp }]">{{ overview.runtime?.status || 'UNKNOWN' }}</b></div>
+        <p>近 24 小时调用观测（非主动探测）</p>
+        <p v-for="(label,kind) in {model:'模型',tool:'工具'}" :key="kind">{{ label }}：{{ callSummary(kind) }}</p>
         <div class="runtime-metrics"><div><strong>{{ overview.runtime?.models?.configured_provider_count ?? '—' }} / {{ overview.runtime?.models?.provider_count ?? '—' }}</strong><span>模型供应商已配置</span></div><div><strong>{{ overview.runtime?.tools?.count ?? '—' }}</strong><span>运行时工具</span></div><div><strong>{{ overview.runtime?.rag?.total_chunks ?? '—' }}</strong><span>RAG 索引分块</span></div><div><strong>{{ overview.runtime?.uptime_seconds == null ? '—' : formatNumber(overview.runtime.uptime_seconds) + 's' }}</strong><span>持续运行</span></div></div>
         <div class="risk-distribution"><span>工具风险分布</span><div><b class="low" :style="{ flex: overview.runtime?.tools?.risk_distribution?.low || 0 }" /><b class="medium" :style="{ flex: overview.runtime?.tools?.risk_distribution?.medium || 0 }" /><b class="high" :style="{ flex: overview.runtime?.tools?.risk_distribution?.high || 0 }" /></div><small>低风险 / 中风险 / 高风险</small></div>
       </section>
@@ -117,7 +124,7 @@ onMounted(fetchOverview)
 
       <section class="activity-panel">
         <div class="panel-head"><div><span>审计记录</span><h2>最近活动</h2></div><button @click="router.push('/console/audit')">全部记录 <el-icon><ArrowRight /></el-icon></button></div>
-        <div v-if="overview.recentActivity?.length" class="activity-list"><article v-for="activity in overview.recentActivity" :key="activity.id"><span class="activity-result" :class="activity.result?.toLowerCase()" /><div><strong>{{ activity.action }}</strong><small>{{ activity.username || 'system' }} · {{ activity.eventType }}</small></div><time>{{ formatTime(activity.createdAt) }}</time></article></div>
+        <div v-if="overview.recentActivity?.length" class="activity-list"><article v-for="activity in overview.recentActivity" :key="activity.id"><span class="activity-result" :class="activity.result?.toLowerCase()" /><div><strong>{{ activity.eventType }}</strong><small>{{ activity.result }}</small></div><time>{{ formatTime(activity.createdAt) }}</time></article></div>
         <div v-else class="activity-empty"><el-icon><Document /></el-icon><strong>暂无审计活动</strong><span>Agent、用户和审批操作会出现在这里。</span></div>
       </section>
     </div>

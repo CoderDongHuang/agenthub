@@ -15,6 +15,17 @@ test.beforeEach(async ({ page }) => {
   })
 })
 
+test('observed failures are separate from unavailable measurements', async ({ page }) => {
+  await page.route('**/api/platform/overview', route => route.fulfill({json:{code:200,data:{...overview,runtime:{},
+    observations:{failed:3,waiting:2,running:1,calls:[{kind:'model',samples:9,failed:2}]}}}}))
+  await page.goto('/console/dashboard')
+  await expect(page.locator('.runtime-panel')).toContainText('模型：9 次调用，2 次失败')
+  await expect(page.locator('.runtime-panel')).toContainText('工具：数据尚不可用')
+  await expect(page.locator('.runtime-badge')).toHaveText('UNKNOWN')
+  await expect(page.locator('.metric-grid article').first().locator('strong')).toHaveText('3')
+  await expect(page.locator('.usage-foot')).not.toContainText('USD')
+})
+
 test('failed overview hides default metrics and recovers after refresh', async ({ page }) => {
   await page.route('**/api/platform/overview', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
   await page.goto('/console/dashboard')

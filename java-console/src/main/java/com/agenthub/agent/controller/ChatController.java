@@ -154,7 +154,7 @@ public class ChatController {
                     error -> {
                         executionFailed.set(true);
                         reportRouteHealth(tenantNumber, route.endpointId(), false, traceService.elapsedMillis(traceStarted), error.getMessage());
-                        recordExecutionAudit(auditRecorded, agentId, userId, tenantId, message, "failed");
+                        recordExecutionAudit(auditRecorded, agentId, userId, tenantId, "failed");
                         completeTrace(traceRecorded, traceId, "failed", telemetry, outputText, traceStarted);
                         try {
                             emitter.send(SseEmitter.event()
@@ -168,7 +168,7 @@ public class ChatController {
                     // onCompleted
                     () -> {
                         String result = executionFailed.get() ? "failed" : "success";
-                        recordExecutionAudit(auditRecorded, agentId, userId, tenantId, message, result);
+                        recordExecutionAudit(auditRecorded, agentId, userId, tenantId, result);
                         if (!executionFailed.get()) {
                             reportRouteHealth(tenantNumber, route.endpointId(), true, traceService.elapsedMillis(traceStarted), null);
                             recordTokenUsage(agentId, sessionId, userId, tenantId, model, telemetry);
@@ -280,10 +280,10 @@ public class ChatController {
     }
 
     private void recordExecutionAudit(AtomicBoolean recorded, Long agentId, String userId,
-                                      String tenantId, String message, String result) {
+                                      String tenantId, String result) {
         if (recorded.compareAndSet(false, true)) {
             auditService.record("agent_execute", Long.valueOf(userId), "user",
-                    "Agent chat: agent=" + agentId, message, result, Long.valueOf(tenantId));
+                    "Agent chat: agent=" + agentId, null, result, Long.valueOf(tenantId));
         }
     }
 
