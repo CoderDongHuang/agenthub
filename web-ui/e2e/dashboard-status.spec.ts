@@ -1,0 +1,43 @@
+import { expect, test } from '@playwright/test'
+
+const overview = {
+  agents: { total: 4, published: 2 }, governance: { pendingApprovals: 1 },
+  usage: { last7Days: [] }, runtime: { status: 'UP' }, recentActivity: [],
+}
+
+test.beforeEach(async ({ page }) => {
+  await page.route(url => url.pathname.startsWith('/api/'), route => {
+    const path = new URL(route.request().url()).pathname
+    const data = path === '/api/auth/me'
+      ? { userId: 1, username: 'test', displayName: 'Test', roles: ['admin'] }
+      : path === '/api/platform/overview' ? overview : []
+    return route.fulfill({ json: { code: 200, data } })
+  })
+})
+
+test('failed overview hides default metrics and recovers after refresh', async ({ page }) => {
+  await page.route('**/api/platform/overview', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
+  await page.goto('/console/dashboard')
+  await expect(page.getByRole('alert')).toContainText('工作台数据读取失败')
+  await expect(page.locator('.metric-grid')).toHaveCount(0)
+  await expect(page.locator('.service-map')).toHaveCount(0)
+  await page.unroute('**/api/platform/overview')
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.locator('.metric-grid')).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Python 运行时可用', exact: true })).toBeVisible()
+  await expect(page.locator('.service-node').filter({ hasText: 'Data Layer' })).toContainText('UNKNOWN')
+})
+
+test('incomplete overview stays unavailable and failed refresh hides stale values', async ({ page }) => {
+  await page.route('**/api/platform/overview', route => route.fulfill({ json: { code: 200, data: {} } }))
+  await page.goto('/console/dashboard')
+  await expect(page.getByRole('alert')).toContainText('工作台数据读取失败')
+  await expect(page.locator('.metric-grid')).toHaveCount(0)
+  await page.unroute('**/api/platform/overview')
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.locator('.metric-grid')).toBeVisible()
+  await page.route('**/api/platform/overview', route => route.fulfill({ status: 503, json: {} }))
+  await page.getByRole('button', { name: '刷新', exact: true }).click()
+  await expect(page.getByRole('alert')).toBeVisible()
+  await expect(page.locator('.metric-grid')).toHaveCount(0)
+})

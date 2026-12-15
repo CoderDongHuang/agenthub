@@ -9,6 +9,7 @@ const router = useRouter()
 const { locale } = useI18n()
 const loading = ref(false)
 const lastUpdated = ref<Date | null>(null)
+const loadError = ref('')
 const overview = ref<any>({
   agents: { total: 0, published: 0, draft: 0, disabled: 0 },
   governance: { pendingApprovals: 0, auditEvents: 0, users: 0, tools: 0, highRiskTools: 0 },
@@ -39,7 +40,7 @@ const serviceNodes = computed(() => [
   { code: 'WEB', name: 'Vue Console', status: 'UP', detail: '当前界面' },
   { code: 'JAVA', name: 'Control Plane', status: 'UP', detail: 'REST :8080 · gRPC :9090' },
   { code: 'PY', name: 'Agent Runtime', status: overview.value.runtime?.status || 'DOWN', detail: 'FastAPI :8000 · gRPC :9091' },
-  { code: 'DATA', name: 'Data Layer', status: 'UP', detail: 'PostgreSQL · Redis' },
+  { code: 'DATA', name: 'Data Layer', status: 'UNKNOWN', detail: 'PostgreSQL · Redis' },
 ])
 
 function formatNumber(value: unknown) {
@@ -57,10 +58,16 @@ function formatTime(value?: string) {
 
 async function fetchOverview() {
   loading.value = true
+  loadError.value = ''
   try {
     const response = await api.get('/platform/overview') as any
-    overview.value = response.data || overview.value
+    const data = response.data
+    if (!data || !data.agents || !data.governance || !data.usage || !data.runtime || !Array.isArray(data.recentActivity))
+      throw new Error('Incomplete overview response')
+    overview.value = data
     lastUpdated.value = new Date()
+  } catch {
+    loadError.value = '工作台数据读取失败，请检查连接后重试。'
   } finally {
     loading.value = false
   }
@@ -76,8 +83,10 @@ onMounted(fetchOverview)
       <div class="console-page-actions"><span v-if="lastUpdated" class="updated-at">更新于 {{ lastUpdated.toLocaleTimeString('zh-CN', { hour12: false }) }}</span><button class="console-icon-button" aria-label="刷新" @click="fetchOverview"><el-icon><Refresh /></el-icon></button><button class="console-primary" @click="router.push('/console/agents')"><el-icon><Plus /></el-icon> 新建 Agent</button></div>
     </div>
 
+    <p v-if="loadError" class="overview-error" role="alert">{{ loadError }}</p>
+    <template v-if="lastUpdated && !loadError">
     <section class="status-banner">
-      <div class="status-summary"><span><i :class="{ up: runtimeUp }" /> PLATFORM STATUS</span><h2>{{ runtimeUp ? '所有核心服务运行正常' : 'Python 运行时当前不可达' }}</h2><p>{{ runtimeUp ? '控制面、执行面与数据层已连接，可以执行 Agent 工作流。' : '管理功能仍可使用，但对话、RAG 和工具执行会受到影响。' }}</p></div>
+      <div class="status-summary"><span><i :class="{ up: runtimeUp }" /> RUNTIME STATUS</span><h2>{{ runtimeUp ? 'Python 运行时可用' : overview.runtime?.status === 'DOWN' ? 'Python 运行时当前不可达' : 'Python 运行时状态未知' }}</h2><p>{{ runtimeUp ? '已获取执行引擎状态与能力。' : '请核对执行引擎连接，对话、RAG 和工具执行可能受到影响。' }}</p></div>
       <div class="status-actions"><button @click="router.push('/console/approvals')"><span>需要处理</span><strong>{{ overview.governance?.pendingApprovals || 0 }} 个审批待办</strong><el-icon><ArrowRight /></el-icon></button><button @click="router.push('/console/audit')"><span>最近记录</span><strong>{{ overview.governance?.auditEvents || 0 }} 条审计事件</strong><el-icon><ArrowRight /></el-icon></button></div>
     </section>
 
@@ -111,11 +120,13 @@ onMounted(fetchOverview)
         <div v-else class="activity-empty"><el-icon><Document /></el-icon><strong>暂无审计活动</strong><span>Agent、用户和审批操作会出现在这里。</span></div>
       </section>
     </div>
+    </template>
   </div>
 </template>
 
 <style scoped>
 .updated-at { color: var(--console-muted); font-size: 12px; }
+.overview-error { padding: 16px; color: var(--console-red); border: 1px solid currentColor; }
 .status-banner { min-height: 180px; padding: 30px; display: grid; grid-template-columns: 1fr .75fr; gap: 50px; background: #171916; color: white; }
 .status-summary > span { display: flex; align-items: center; gap: 8px; color: #747b71; font-family: ui-monospace, monospace; font-size: 12px; }
 .status-summary > span i { width: 7px; height: 7px; background: var(--console-red); }
