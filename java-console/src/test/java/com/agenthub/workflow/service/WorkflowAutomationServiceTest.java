@@ -90,6 +90,19 @@ class WorkflowAutomationServiceTest {
         assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workspace_execution SET status=?") && write.get(2).toString().contains("saved")));
     }
 
+    @Test void retriesReuseCompletedChildArtifactsWithoutCallingAgent() throws Exception {
+        prepare(Map.of("nodes", List.of(Map.of("id", "sub", "type", "subflow", "templateId", 1,
+                "subflowSnapshot", Map.of("nodes", List.of(Map.of("id", "agent", "type", "agent", "agentId", 1),
+                        Map.of("id", "out", "type", "output", "inputRefs", List.of(Map.of("fromNodeId", "agent", "outputKey", "result")))))))), List.of());
+        when(jdbc.queryForList(contains("SELECT artifact::text"), eq(9L), eq("sub/agent")))
+                .thenReturn(List.of(Map.of("artifact", "{\"result\":\"saved child output\"}")));
+        service.processQueuedExecutions();
+        verifyNoInteractions(runtime);
+        assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workspace_execution SET status=?")
+                && "completed".equals(write.get(1)) && write.get(2).toString().contains("saved child output")));
+        assertFalse(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("INSERT INTO workflow_node_run") && "sub/agent".equals(write.get(2))));
+    }
+
     @Test void classifiesCausesWithoutGuessingRootCause() {
         assertEquals("TIMEOUT", WorkflowAutomationService.errorType(new IllegalStateException(new java.util.concurrent.TimeoutException()), "agent"));
         assertEquals("DEPENDENCY_MISSING", WorkflowAutomationService.errorType(new WorkflowGraph.DependencyMissingException("missing"), "agent"));

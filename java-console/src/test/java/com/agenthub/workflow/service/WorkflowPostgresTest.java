@@ -25,7 +25,8 @@ class WorkflowPostgresTest {
             Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema).load().migrate();
             ObjectMapper mapper = new ObjectMapper();
             PythonAgentClient runtime = mock(PythonAgentClient.class);
-            WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", mock(WorkflowFailureInjection.class),
+            WorkflowFailureInjection injection = mock(WorkflowFailureInjection.class);
+            WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection,
                     new WorkflowDefinitionSnapshot(jdbc, mapper, new com.agenthub.release.service.AgentVersionService(jdbc, mapper)),
                     new com.agenthub.observability.service.TraceService(jdbc, mapper));
             Map<String, Object> definition = Map.of("nodes", List.of(Map.of("id", "entry", "type", "entry"),
@@ -77,6 +78,21 @@ class WorkflowPostgresTest {
                     jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event WHERE execution_id=?", Long.class, frozen));
             Map<String, Object> timeline = diagnostics.get(7L, frozen);
             assertFalse(((List<?>) timeline.get("events")).isEmpty());
+            Map<String, Object> recoverable = Map.of("nodes", List.of(Map.of("id", "entry", "type", "entry"),
+                    Map.of("id", "out", "type", "output")));
+            jdbc.update("UPDATE workflow_template SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(recoverable), template);
+            doThrow(new IllegalStateException("test failure")).when(injection).check("sub/out");
+            long recovering = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of("message", "persisted artifact"), "recovery").get("executionId")).longValue();
+            service.processQueuedExecutions();
+            assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, recovering));
+            assertEquals("persisted artifact", jdbc.queryForObject("SELECT artifact->>'message' FROM workflow_node_run WHERE execution_id=? AND node_id='sub/entry'", String.class, recovering));
+            reset(injection);
+            doThrow(new AssertionError("Completed child was executed again")).when(injection).check("sub/entry");
+            jdbc.update("UPDATE workspace_execution SET status='queued',next_attempt_at=NOW() WHERE id=?", recovering);
+            service.processQueuedExecutions();
+            assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, recovering));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='sub/entry'", Integer.class, recovering));
+            assertFalse(mapper.writeValueAsString(diagnostics.get(7L, recovering)).contains("persisted artifact"));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

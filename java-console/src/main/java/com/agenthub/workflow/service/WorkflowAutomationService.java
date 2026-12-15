@@ -430,6 +430,14 @@ public class WorkflowAutomationService {
             tracked.put("id", text(node.get("id")) + "/" + childId);
             tracked.put("inputRefs", WorkflowGraph.maps(child.get("inputRefs")).stream().map(ref ->
                     Map.of("fromNodeId", text(node.get("id")) + "/" + text(ref.get("fromNodeId")), "outputKey", ref.get("outputKey"))).toList());
+            List<Map<String, Object>> saved = jdbc.queryForList(
+                    "SELECT artifact::text AS artifact FROM workflow_node_run WHERE execution_id=? AND node_id=? " +
+                            "AND status='completed' AND artifact IS NOT NULL ORDER BY attempt DESC LIMIT 1",
+                    executionId, text(tracked.get("id")));
+            if (!saved.isEmpty()) {
+                outputs.put(childId, parseMap(saved.getFirst().get("artifact")));
+                continue;
+            }
             if (!graph.active(childId, outputs)) {
                 recordNode(executionId, tracked, execution, "skipped", null);
                 continue;
@@ -440,7 +448,7 @@ public class WorkflowAutomationService {
                 failureInjection.check(text(tracked.get("id")));
                 Object output = executeNode(executionId, tenantId, execution, graph.input(child, input, outputs), tracked, depth);
                 outputs.put(childId, outputMap(output));
-                recordNode(executionId, tracked, execution, "completed", null);
+                completeNode(executionId, tracked, execution, output);
                 event(executionId, text(tracked.get("id")), "node_completed", Map.of());
             } catch (Exception exception) {
                 String error = errorType(exception, text(child.get("type")));
@@ -509,6 +517,13 @@ public class WorkflowAutomationService {
                 executionId, text(node.get("id")), longValue(node.get("agentId")), status, errorType,
                 intValue(execution.get("attempt_count"), 1), json(node.getOrDefault("inputRefs", List.of())),
                 longValue(snapshot.get("id")), snapshot.get("version"), asMap(snapshot.get("config")).get("model"));
+    }
+
+    private void completeNode(Long executionId, Map<String, Object> node, Map<String, Object> execution, Object output) {
+        int updated = jdbc.update("UPDATE workflow_node_run SET status='completed',error_type=NULL,artifact=?::jsonb,recorded_at=NOW() " +
+                        "WHERE execution_id=? AND node_id=? AND attempt=? AND status='running'",
+                json(outputMap(output)), executionId, text(node.get("id")), intValue(execution.get("attempt_count"), 1));
+        if (updated != 1) throw new IllegalStateException("Node completion could not be persisted");
     }
 
     private boolean approved(Long executionId, String nodeId) {
