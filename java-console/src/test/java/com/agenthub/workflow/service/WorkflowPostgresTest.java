@@ -125,6 +125,17 @@ class WorkflowPostgresTest {
             assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, recovering));
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='sub/entry'", Integer.class, recovering));
             assertFalse(mapper.writeValueAsString(diagnostics.get(7L, recovering)).contains("persisted artifact"));
+            Map<String, Object> approvalGraph = Map.of("nodes", List.of(Map.of("id", "broken", "type", "unsupported"),
+                    Map.of("id", "approval", "type", "approval")), "edges", List.of());
+            jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(approvalGraph), workflow);
+            long approvalExecution = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "approval-failure").get("executionId")).longValue();
+            service.processQueuedExecutions();
+            assertEquals("waiting_for_approval", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, approvalExecution));
+            jdbc.update("INSERT INTO workflow_execution_event(execution_id,node_id,event_type,payload) VALUES (?,'approval','approve','{}'::jsonb)", approvalExecution);
+            jdbc.update("UPDATE workspace_execution SET status='queued',next_attempt_at=NOW() WHERE id=?", approvalExecution);
+            service.processQueuedExecutions();
+            assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, approvalExecution));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='broken'", Integer.class, approvalExecution));
             jdbc.update("INSERT INTO tool_definition(tenant_id,tool_name,tool_code,description,side_effect) VALUES (7,'read','read','Test read tool','NONE')");
             Map<String, Object> toolDefinition = Map.of("nodes", List.of(Map.of("id", "read", "type", "tool", "toolName", "read", "sideEffect", "NON_IDEMPOTENT"),
                     Map.of("id", "send", "type", "tool", "toolName", "unregistered", "sideEffect", "NONE")), "edges", List.of());

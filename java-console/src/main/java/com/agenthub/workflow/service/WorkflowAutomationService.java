@@ -254,6 +254,15 @@ public class WorkflowAutomationService {
         }
         boolean failedRun = false;
         Set<String> settled = new HashSet<>();
+        boolean resumingApproval = steps.stream().anyMatch(prior -> "waiting_for_approval".equals(prior.get("status")));
+        if (resumingApproval) {
+            for (Map<String, Object> prior : steps) {
+                if ("failed".equals(prior.get("status"))) {
+                    settled.add(text(prior.get("nodeId")));
+                    failedRun = true;
+                }
+            }
+        }
         try (var pool = java.util.concurrent.Executors.newFixedThreadPool(Math.min(8, nodes.size()))) {
         while (settled.size() < nodes.size()) {
             if (jdbc.update("UPDATE workspace_execution SET lease_expires_at=NOW()+INTERVAL '10 minutes' " +
