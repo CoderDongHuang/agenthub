@@ -6,6 +6,7 @@ import type { AppLocale } from '../i18n'
 
 const { locale } = useI18n()
 const originalText = new WeakMap<CharacterData, string>()
+const renderedText = new WeakMap<CharacterData, string>()
 const originalAttributes = new WeakMap<Element, Map<string, string>>()
 const translatedAttributes = ['aria-label', 'placeholder', 'title', 'description', 'alt']
 let observer: MutationObserver | undefined
@@ -19,10 +20,15 @@ function shouldSkip(node: Node) {
 function updateText(node: CharacterData) {
   if (shouldSkip(node)) return
   const current = node.data
-  if (!originalText.has(node) && /\p{Script=Han}/u.test(current)) originalText.set(node, current)
+  // Vue can reuse a text node for a different API value between locale changes.
+  if (current !== renderedText.get(node)) {
+    if (/\p{Script=Han}/u.test(current)) originalText.set(node, current)
+    else originalText.delete(node)
+  }
   const source = originalText.get(node)
   if (!source) return
   const next = locale.value === 'zh-CN' ? source : translateUiText(source, locale.value as AppLocale)
+  renderedText.set(node, next)
   if (node.data !== next) node.data = next
 }
 

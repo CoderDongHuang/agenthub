@@ -19,6 +19,10 @@ jobs:
         working-directory: web-ui
       - run: npm run build
         working-directory: web-ui
+        env:
+          VITE_DIAGNOSTICS_DEMO: 'false'
+      - run: node scripts/check-production.mjs
+        working-directory: web-ui
       - run: npx playwright install --with-deps chromium
         working-directory: web-ui
       - run: npx playwright test e2e/workflow-diagnostics.spec.ts e2e/dashboard-status.spec.ts

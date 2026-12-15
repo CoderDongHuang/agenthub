@@ -37,9 +37,9 @@ const metricItems = computed(() => [
 const totalTokens = computed(() => Number(overview.value.usage?.monthlyInputTokens || 0) + Number(overview.value.usage?.monthlyOutputTokens || 0))
 
 const serviceNodes = computed(() => [
-  { code: 'WEB', name: 'Vue Console', status: 'UP', detail: '当前界面' },
-  { code: 'JAVA', name: 'Control Plane', status: 'UP', detail: 'REST :8080 · gRPC :9090' },
-  { code: 'PY', name: 'Agent Runtime', status: overview.value.runtime?.status || 'DOWN', detail: 'FastAPI :8000 · gRPC :9091' },
+  { code: 'WEB', name: 'Vue Console', status: 'UNKNOWN', detail: '当前界面' },
+  { code: 'JAVA', name: 'Control Plane', status: 'UNKNOWN', detail: 'REST :8080 · gRPC :9090' },
+  { code: 'PY', name: 'Agent Runtime', status: overview.value.runtime?.status || 'UNKNOWN', detail: 'FastAPI :8000 · gRPC :9091' },
   { code: 'DATA', name: 'Data Layer', status: 'UNKNOWN', detail: 'PostgreSQL · Redis' },
 ])
 
@@ -105,7 +105,8 @@ onMounted(fetchOverview)
 
       <section class="runtime-panel">
         <div class="panel-head"><div><span>运行能力</span><h2>执行引擎</h2></div><b :class="['runtime-badge', { up: runtimeUp }]">{{ overview.runtime?.status || 'DOWN' }}</b></div>
-        <div class="runtime-metrics"><div><strong>{{ overview.runtime?.models?.configured_provider_count || 0 }} / {{ overview.runtime?.models?.provider_count || 0 }}</strong><span>模型供应商已配置</span></div><div><strong>{{ overview.runtime?.tools?.count || 0 }}</strong><span>运行时工具</span></div><div><strong>{{ overview.runtime?.rag?.total_chunks || 0 }}</strong><span>RAG 索引分块</span></div><div><strong>{{ formatNumber(overview.runtime?.uptime_seconds || 0) }}s</strong><span>持续运行</span></div></div>
+        <p>模型 / 工具健康：数据尚不可用</p>
+        <div class="runtime-metrics"><div><strong>{{ overview.runtime?.models?.configured_provider_count ?? '—' }} / {{ overview.runtime?.models?.provider_count ?? '—' }}</strong><span>模型供应商已配置</span></div><div><strong>{{ overview.runtime?.tools?.count ?? '—' }}</strong><span>运行时工具</span></div><div><strong>{{ overview.runtime?.rag?.total_chunks ?? '—' }}</strong><span>RAG 索引分块</span></div><div><strong>{{ overview.runtime?.uptime_seconds == null ? '—' : formatNumber(overview.runtime.uptime_seconds) + 's' }}</strong><span>持续运行</span></div></div>
         <div class="risk-distribution"><span>工具风险分布</span><div><b class="low" :style="{ flex: overview.runtime?.tools?.risk_distribution?.low || 0 }" /><b class="medium" :style="{ flex: overview.runtime?.tools?.risk_distribution?.medium || 0 }" /><b class="high" :style="{ flex: overview.runtime?.tools?.risk_distribution?.high || 0 }" /></div><small>低风险 / 中风险 / 高风险</small></div>
       </section>
 

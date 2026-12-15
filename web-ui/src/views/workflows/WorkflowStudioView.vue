@@ -1,14 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
+const Drill = import.meta.env.DEV && import.meta.env.VITE_DIAGNOSTICS_DEMO === 'true'
+  ? defineAsyncComponent(() => import('./DiagnosticDrill.vue')) : null
 import { Check, CircleCheck, Close, Connection, Plus, Promotion, Refresh, SetUp, VideoPlay } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useAuthStore } from '../../stores/auth'
 import { useI18n } from 'vue-i18n'
 import api from '../../api'
+import StatusBadge from '../../components/StatusBadge.vue'
+import { anomalies, canonical, statusInfo } from '../../components/runStatus'
 
 const { locale } = useI18n()
 const auth = useAuthStore()
 const summaryOnly = ref(false)
+const panel = ref('graph')
+const meta = ref<{status?:string; initiatorId?:number; startedAt?:string; completedAt?:string; snapshotVersion?:string}>({})
+const elapsed = computed(() => {
+  const ms = Date.parse(meta.value.completedAt || '') - Date.parse(meta.value.startedAt || '')
+  return ms >= 0 ? `${(ms / 1000).toFixed(2)} s` : '—'
+})
+function inspect(id: NodeId) { selectedId.value = id; panel.value = 'detail' }
+function sources(raw: unknown) {
+  try {
+    const refs = typeof raw === 'string' ? JSON.parse(raw) : raw
+    if (Array.isArray(refs)) return refs.map(r => `${r.fromNodeId}.${r.outputKey}`).join('、') || '无上游引用'
+  } catch { /* Legacy records can contain plain text. */ }
+  return typeof raw === 'string' ? raw : '数据尚不可用'
+}
 interface NodeRun { dispatchId?: string; requiresReconciliation?: boolean; constraintViolated?: string }
 
 type NodeType = 'entry' | 'agent' | 'approval' | 'tool' | 'output' | 'branch' | 'subflow'
@@ -96,6 +114,9 @@ async function reconcile(row: NodeRun, decision: 'applied' | 'not_applied') {
 const diagnosticError = ref('')
 const executionGraph = ref<{ nodes: FlowNode[]; edges: FlowEdge[]; missingFields?: string[] }>()
 const events = ref<WorkflowEvent[]>([])
+const alerts = computed(() => anomalies(events.value))
+const currentRuns = computed(() => diagnostics.value.filter(r => String(r.nodeId) === String(selectedId.value)).sort((a,b) => b.attempt - a.attempt))
+const activeRun = computed(() => currentRuns.value[0])
 const message = ref('请整理这条客户请求并给出处理建议。')
 const executions = ref<WorkflowExecution[]>([])
 const nodes = ref<FlowNode[]>([])
@@ -120,8 +141,8 @@ const latestRuns = computed(() => {
 const failedNodes = computed(() => [...latestRuns.value.values()].filter(run => run.status === 'failed'))
 const waitingNodes = computed(() => [...latestRuns.value.values()].filter(run => run.status === 'waiting_for_approval'))
 const nodeStates = computed(() => {
-  const states = new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), step.status]))
-  latestRuns.value.forEach((run, id) => states.set(id, run.status))
+  const states = new Map((displayedExecution.value?.result?.steps || []).map(step => [String(step.nodeId), canonical(step.status)]))
+  latestRuns.value.forEach((run, id) => states.set(id, canonical(run.status)))
   return states
 })
 const edges = computed<FlowEdge[]>(() => {
@@ -188,6 +209,8 @@ async function selectWorkflow(id: number) {
 
 async function loadDiagnostics() {
   const id = executionId.value
+  meta.value = {}
+  panel.value = 'graph'
   summaryOnly.value = false
   confirmSideEffects.value = false
   diagnostics.value = []
@@ -200,11 +223,15 @@ async function loadDiagnostics() {
     if (response.code !== 200) throw new Error(response.message)
     if (id !== executionId.value) return
     summaryOnly.value = response.data.summaryOnly === true
-    diagnostics.value = response.data.nodeRuns
-    executionGraph.value = response.data.graph
-    events.value = response.data.events || []
+    meta.value = response.data
+    diagnostics.value = (response.data.nodeRuns || []).map((r: NodeRun) => ({ ...r, status: canonical(r.status) === 'unknown' ? r.status : canonical(r.status), missingFields: r.missingFields || [] }))
+    const graph = response.data.graph
+    if (Array.isArray(graph?.nodes)) executionGraph.value = { ...graph, nodes: graph.nodes.map((n: FlowNode, i:number) => ({ ...n, x: n.x ?? 30 + i % 3 * 220, y: n.y ?? 50 + Math.floor(i/3) * 136 })) }
+    selectedId.value = failedNodes.value[0]?.nodeId ?? waitingNodes.value[0]?.nodeId ?? graph?.nodes?.[0]?.id ?? 1
+    events.value = [...(response.data.events || [])].sort((a,b) => a.sequence-b.sequence)
+    if (!diagnostics.value.length) diagnosticError.value = '节点数据尚不可用'
     if (response.data.missingFields?.length) diagnosticError.value = 'UNKNOWN · 缺失 ' + response.data.missingFields.join(', ')
-  } catch { diagnosticError.value = '诊断数据读取失败，请稍后重试' }
+  } catch { if (id === executionId.value) diagnosticError.value = '诊断数据读取失败，请稍后重试' }
 }
 
 function editDefinition() {
@@ -354,17 +381,25 @@ onMounted(load)
       <div v-else class="console-page-actions"><button class="console-secondary" :disabled="saving" @click="createWorkflow"><el-icon><Plus /></el-icon> 新建流程</button><button class="console-secondary" :disabled="saving || !workflow || Boolean(executionId)" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || saving || !workflow || Boolean(executionId)" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
     </div>
 
-    <section class="workflow-summary">
+    <component v-if="Drill" :is="Drill" />
+    <section v-if="executionId" class="run-head" aria-label="运行详情">
+      <strong>{{ workflow?.name }} / #{{ executionId }}</strong><StatusBadge :status="meta.status || displayedExecution?.status" />
+      <span v-if="!summaryOnly">耗时 {{ elapsed }} · 发起人 {{ meta.initiatorId ?? '—' }} · 快照 {{ meta.snapshotVersion ?? '—' }}</span>
+      <b v-if="failedNodes.length">{{ failedNodes.length }} 个失败节点</b>
+      <span v-if="summaryOnly">仅节点摘要</span>
+      <button class="console-secondary" @click="editDefinition">编辑定义</button>
+    </section>
+    <section v-else class="workflow-summary">
       <div><span class="summary-icon sage"><el-icon><Connection /></el-icon></span><strong>{{ workflow?.name || '流程编排' }}</strong><small>{{ canvasNodes.length }} {{ locale === 'en-US' ? 'nodes' : '个节点' }} · 配置持久化到工作区</small></div>
       <div><span>失败节点</span><strong>{{ failedNodes.length }}</strong><small>{{ diagnosticError || '当前运行诊断' }}</small></div>
       <div><span>审批节点</span><strong>{{ canvasNodes.filter(node => node.type === 'approval').length }}</strong><small>执行到审批节点时暂停</small></div>
-      <div><span>最近执行</span><strong>{{ lastExecution?.status || '暂无' }}</strong><small>{{ lastExecution?.started_at || '尚未产生执行记录' }}</small></div>
+      <div><span>最近执行</span><StatusBadge v-if="lastExecution" :status="lastExecution.status" /><small>{{ lastExecution?.started_at || '尚未产生执行记录' }}</small></div>
     </section>
 
     <section v-if="parents.length" class="execution-controls">{{ parents.map(item => item.resource.name).join(' / ') }} / {{ workflow?.name }}</section>
     <section v-else class="execution-controls" :inert="saving">
       <el-select :model-value="workflow?.id" placeholder="选择工作流" aria-label="选择工作流" @change="selectWorkflow"><el-option v-for="item in resources" :key="item.id" :value="item.id" :label="item.name" /></el-select>
-      <el-select v-model="executionId" placeholder="选择执行记录" aria-label="选择执行记录" @change="loadDiagnostics"><el-option v-for="item in executions" :key="item.id" :value="item.id" :label="'#' + item.id + ' · ' + item.status" /></el-select>
+      <el-select v-model="executionId" placeholder="选择执行记录" aria-label="选择执行记录" @change="loadDiagnostics"><el-option v-for="item in executions" :key="item.id" :value="item.id" :label="'#' + item.id + ' · ' + statusInfo(item.status)[0]">#{{ item.id }} · <StatusBadge :status="item.status" /></el-option></el-select>
       <el-input v-model="message" aria-label="业务输入" placeholder="业务输入" />
     </section>
 
@@ -387,8 +422,12 @@ onMounted(load)
         <button class="console-secondary" :disabled="transitioning" @click="transitionExecution('reject', node.nodeId)"><el-icon><Close /></el-icon>拒绝</button>
       </div>
     </section>
-    <div v-if="!summaryOnly" class="studio-shell" :inert="saving">
-      <aside class="node-palette" :inert="Boolean(executionId)">
+    <nav v-if="executionId && !summaryOnly" class="run-tabs" aria-label="运行视图">
+      <button :aria-pressed="panel==='graph'" @click="panel='graph'">依赖图</button>
+      <button :aria-pressed="panel==='detail'" @click="panel='detail'">详情</button>
+    </nav>
+    <div v-if="!summaryOnly" class="studio-shell" :class="{ 'run-mode': executionId, 'show-detail': panel==='detail' }" :inert="saving">
+      <aside v-if="!executionId" class="node-palette">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
         <button v-if="!parents.length" @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
         <button v-if="parents.length < 5" @click="addNode('subflow', '子流程', '子流程')"><el-icon><Connection /></el-icon><strong>子流程</strong><el-icon><Plus /></el-icon></button>
@@ -397,49 +436,68 @@ onMounted(load)
       </aside>
 
       <section class="flow-canvas">
-        <div class="canvas-toolbar"><span>{{ workflow?.name || '流程' }} / {{ workflow?.status || 'draft' }}</span><button v-if="executionId" class="console-secondary" @click="editDefinition">编辑定义</button><b v-else>草稿</b></div>
+        <div class="canvas-toolbar"><span>{{ executionId ? '依赖图' : workflow?.name }}</span><span v-if="executionId">{{ canvasNodes.length }} 个节点 · {{ edges.length }} 条依赖</span><b v-else>草稿</b></div>
+        <p v-if="executionId && canvasNodes.length && !Array.isArray(executionGraph?.edges)" class="snapshot-warning">依赖数据尚不可用</p>
         <div class="canvas-grid">
           <p v-if="executionId && !canvasNodes.length" class="snapshot-warning">{{ diagnosticError || 'UNKNOWN · 缺少当次执行的定义快照' }}</p>
           <span v-for="(edge, index) in connectors" :key="index" class="connector" :class="[edge.kind, { affected: affectedNodes.has(String(edge.source)) }]" :style="edge.style" :data-source="edge.source" :data-target="edge.target"><small>{{ edge.condition }}</small></span>
-          <button v-for="node in canvasNodes" :key="node.id" :data-node-id="node.id" :class="['flow-node-card', node.type, nodeStates.get(String(node.id)), { selected: selectedId === node.id, affected: affectedNodes.has(String(node.id)) }]" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @click="selectedId = node.id">
-            <span>{{ typeLabel[node.type] }}</span><strong>{{ node.title }}</strong><small>{{ node.detail }}</small><i />
+          <button v-for="node in canvasNodes" :key="node.id" :data-node-id="node.id" :class="['flow-node-card', node.type, nodeStates.get(String(node.id)), { selected: String(selectedId) === String(node.id), affected: affectedNodes.has(String(node.id)) }]" :style="{ left: `${node.x}px`, top: `${node.y}px` }" @click="inspect(node.id)">
+            <StatusBadge v-if="executionId" :status="latestRuns.get(String(node.id))?.status || nodeStates.get(String(node.id))" /><span v-else>{{ typeLabel[node.type] }}</span><strong>{{ node.title || node.id }}</strong><small>{{ executionId ? latestRuns.get(String(node.id))?.errorType || typeLabel[node.type] : node.detail }}</small><i />
           </button>
         </div>
       </section>
 
-      <aside v-if="canvasNodes.length" class="property-panel">
-        <div class="studio-title"><span>节点设置</span><small>#{{ selected.id }}</small></div>
-        <fieldset :disabled="Boolean(executionId)">
+      <aside v-if="canvasNodes.length || executionId" class="property-panel">
+        <div class="studio-title"><span>{{ executionId ? '节点详情' : '节点设置' }}</span><small>#{{ selectedId }}</small></div>
+        <template v-if="executionId">
+          <p v-if="!activeRun">节点数据尚不可用</p>
+          <template v-else>
+            <StatusBadge :status="activeRun.status" />
+            <h3>{{ activeRun.errorType || activeRun.nodeId }}</h3>
+            <p v-if="activeRun.agentId">Agent #{{ activeRun.agentId }}</p>
+            <p>上游来源：{{ sources(activeRun.upstreamInputSource) }}</p>
+            <p v-if="activeRun.suggestedAction" class="advice">{{ activeRun.suggestedAction }}</p>
+            <details v-if="activeRun.ruleId"><summary>依据 · {{ activeRun.ruleId }}</summary>匹配记录：{{ activeRun.errorType }} · {{ activeRun.constraintViolated || 'UNKNOWN' }}</details>
+            <h4>尝试记录</h4>
+            <div v-for="run in currentRuns" :key="run.attempt" class="attempt">#{{ run.attempt }} <StatusBadge :status="run.status" /> {{ run.errorType }}<small>{{ run.timestamp }}</small><p v-if="run.missingFields.length">UNKNOWN · {{ run.missingFields.join(', ') }}</p></div>
+          </template>
+        </template>
+        <fieldset v-if="!executionId || canvasNodes.some(n => String(n.id) === String(selectedId))" :disabled="Boolean(executionId)">
         <button v-if="selected.type === 'subflow' && !executionId" class="console-secondary" @click="enterChild">编辑子流程</button>
         <label><span>节点名称</span><input v-model="selected.title" /></label>
+        <template v-if="!executionId">
         <label><span>说明</span><textarea v-model="selected.detail" rows="3" /></label>
         <label v-if="selected.type === 'agent'"><span>Agent ID</span><input v-model.number="selected.agentId" type="number" min="1" /></label>
         <label v-if="selected.type === 'agent'"><span>处理要求</span><textarea v-model="selected.prompt" rows="3" /></label>
         <label v-if="selected.type === 'tool'"><span>工具名称</span><input v-model="selected.toolName" /></label>
         <label><span>输入引用</span><textarea :key="String(selected.id)" :value="JSON.stringify(selected.inputRefs || [], null, 2)" rows="5" @change="updateInputRefs" /></label>
-        </fieldset>
-        <dl v-if="latestRuns.get(String(selected.id))" class="trace-identity">
-          <dt>版本</dt><dd>{{ latestRuns.get(String(selected.id))?.agentVersion ?? 'UNKNOWN' }}</dd>
-          <dt>模型</dt><dd>{{ latestRuns.get(String(selected.id))?.model || 'UNKNOWN' }}</dd>
-          <dt>Trace</dt><dd>{{ latestRuns.get(String(selected.id))?.traceId || 'UNKNOWN' }}</dd>
+        </template></fieldset>
+        <dl v-if="activeRun" class="trace-identity">
+          <dt>版本</dt><dd>{{ activeRun.agentVersion ?? 'UNKNOWN' }}</dd>
+          <dt>模型</dt><dd>{{ activeRun.model || 'UNKNOWN' }}</dd>
+          <dt>Trace</dt><dd>{{ activeRun.traceId || 'UNKNOWN' }}</dd>
         </dl>
-        <div v-for="run in diagnostics.filter(item => String(item.nodeId) === String(selected.id))" :key="run.attempt" class="node-diagnosis"><strong>{{ run.status }}</strong><p>{{ run.errorType || '—' }} · Agent {{ run.agentId ?? '—' }}</p><small>{{ run.timestamp }} · {{ run.attempt }}</small><p v-if="run.missingFields.length">UNKNOWN · {{ run.missingFields.join(', ') }}</p><p v-if="run.upstreamInputSource">{{ run.upstreamInputSource }}</p></div>
       </aside>
     </div>
     <section class="failure-list" aria-label="节点诊断">
       <h2>节点诊断</h2>
       <p v-if="diagnosticError" role="alert">{{ diagnosticError }}</p>
       <table v-else-if="summaryOnly"><thead><tr><th>节点</th><th>状态</th><th>错误类型</th></tr></thead>
-        <tbody><tr v-for="run in diagnostics" :key="run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.status }}</td><td>{{ run.errorType || '—' }}</td></tr></tbody>
+        <tbody><tr v-for="run in diagnostics" :key="run.nodeId"><td>{{ run.nodeId }}</td><td><StatusBadge :status="run.status" /></td><td>{{ run.errorType || '—' }}</td></tr></tbody>
       </table>
       <p v-else-if="!failedNodes.length">{{ executionId ? '当前没有失败节点记录' : '暂无执行记录' }}</p>
-      <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th><th>建议</th></tr></thead><tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="selectedId = run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td><td>{{ run.suggestedAction || '—' }}<small v-if="run.ruleId"> · {{ run.ruleId }}</small></td></tr></tbody></table>
+      <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th><th>建议</th></tr></thead>
+        <tbody><tr v-for="run in failedNodes" :key="String(run.nodeId) + run.attempt" @click="inspect(run.nodeId)">
+          <td><button class="console-secondary" @click.stop="inspect(run.nodeId)">{{ run.nodeId }}</button></td><td>{{ run.agentId ?? '—' }}</td><td>{{ run.errorType || 'UNKNOWN' }}</td><td>{{ run.timestamp || 'UNKNOWN' }}</td><td>{{ run.attempt }}</td><td>{{ run.missingFields.join(', ') || '—' }}</td><td>{{ run.suggestedAction || '—' }}<small v-if="run.ruleId"> · {{ run.ruleId }}</small></td>
+        </tr></tbody>
+      </table>
     </section>
-    <section v-if="executionId && !summaryOnly" class="execution-timeline" aria-label="执行时间线">
-      <h2>执行时间线</h2>
+    <details v-if="executionId && !summaryOnly" class="execution-timeline" aria-label="执行时间线" :open="alerts.size > 0">
+      <summary>执行时间线 · {{ events.length }} 条记录</summary>
+      <p v-for="[id, raw] in alerts" :key="id" role="alert">状态异常 · 事件 {{ id }} · {{ raw }}</p>
       <p v-if="!events.length">UNKNOWN · 暂无事件记录</p>
       <ol v-else><li v-for="event in events" :key="event.id" :data-sequence="event.sequence"><strong>#{{ event.sequence }} · {{ event.eventType }}</strong><span>{{ event.nodeId || '流程' }} · {{ event.timestamp }}</span><small v-if="event.parentEventId || event.causationId">父事件 {{ event.parentEventId || '—' }} · 来源事件 {{ event.causationId || '—' }}</small></li></ol>
-    </section>
+    </details>
   </div>
 </template>
 
@@ -528,4 +586,29 @@ onMounted(load)
 .property-tip span { font-size: 12px; line-height: 1.5; }
 @media (max-width: 1200px) { .studio-shell { height: auto; grid-template-columns: 190px minmax(0, 1fr); } .property-panel { grid-column: 1 / -1; border-top: 1px solid var(--console-line); } }
 @media (max-width: 760px) { .workflow-summary { grid-template-columns: 1fr 1fr; } .workflow-summary > div { border-bottom: 1px solid var(--console-line); } .workflow-summary > div:first-child { grid-column: 1 / -1; } .studio-shell { height: auto; grid-template-columns: 1fr; overflow: visible; } .node-palette { border-right: 0; border-bottom: 1px solid var(--console-line); } .flow-canvas { min-height: 520px; overflow-x: auto; } }
+.run-head,.run-tabs { display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:13px;padding:14px 0;border-block:1px solid var(--border);color:var(--text-2);overflow-wrap:anywhere }
+.run-head b,.execution-timeline [role=alert] {color:var(--status-error)}
+.run-head button {margin-left:auto}
+.run-tabs {display:none}
+.studio-shell.run-mode {grid-template-columns:minmax(0,1fr) minmax(300px,34%);background:var(--surface-1);height:540px;color:var(--text-1)}
+.run-mode .property-panel {grid-column:auto;overflow:auto;overflow-wrap:anywhere;background:var(--surface-2);font-size:13px;line-height:1.6}
+.run-mode .property-panel :is(h3,h4,p,details,.attempt) {margin-top:10px}
+.run-mode .advice,.attempt {padding:10px;background:var(--surface-1);border-left:3px solid var(--border)}
+.run-mode .advice {border-color:var(--status-warning)}
+.attempt small {display:block;color:var(--text-3)}
+.run-mode .flow-canvas {min-width:0;overflow:auto}
+.run-mode .flow-node-card {background:var(--surface-1);color:var(--text-1);border-color:var(--border)}
+.run-mode .flow-node-card.failed,.run-mode .flow-node-card.partial_failed {border-color:var(--status-error)}
+.run-mode .flow-node-card.completed {border-top-color:var(--status-success)}
+.run-mode .flow-node-card.affected:not(.failed) {border-color:var(--status-error);border-style:dashed}
+.run-mode .flow-node-card i {display:none}
+.run-mode .flow-node-card :is(strong,small) {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+summary {cursor:pointer;font-weight:600}
+@media(max-width:760px){
+  .run-tabs {display:flex}.run-tabs button {background:none;border:0;border-bottom:2px solid transparent;padding:8px;color:var(--text-2)}
+  .run-tabs [aria-pressed=true] {border-color:var(--status-running);color:var(--status-running)}
+  .studio-shell.run-mode {display:block;height:auto;overflow:hidden}
+  .run-mode.show-detail .flow-canvas,.run-mode:not(.show-detail) .property-panel {display:none}
+  .run-mode .flow-canvas {min-height:360px;height:55vh}.run-head button {margin-left:0}
+}
 </style>

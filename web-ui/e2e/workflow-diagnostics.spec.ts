@@ -76,6 +76,24 @@ test('uncertain dispatch requires an explicit admin decision before retry', asyn
   expect((await request).postDataJSON()).toEqual({ action: 'reconcile', decision: 'not_applied', nodeId: 'send', attempt: 3, dispatchId: 'dispatch' })
 })
 
+test('three failures, unknown status and anomalous events remain distinct on mobile', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.route('**/diagnostics', route => route.fulfill({ json: { code: 200, data: {
+    status: 'FUTURE_STATE', graph: { nodes, edges: [] },
+    nodeRuns: nodes.map((n, i) => ({ nodeId: n.id, agentId: i+1, status: 'FAILED', errorType: 'TIMEOUT', attempt: 1 })),
+    events: [{id:2,sequence:2,eventType:'node_started',nodeId:'first'}, {id:1,sequence:1,eventType:'node_completed',nodeId:'first'}],
+  } } }))
+  await page.goto('/console/workflows')
+  await expect(page.locator('.run-head')).toContainText('未知状态 · FUTURE_STATE')
+  await expect(page.locator('.failure-list tbody tr')).toHaveCount(3)
+  await expect(page.locator('.execution-timeline')).toContainText('状态异常')
+  await page.locator('[data-node-id="first"]').click()
+  await expect(page.locator('.property-panel')).toContainText('Agent #2')
+  await expect(page.locator('.flow-canvas')).toBeHidden()
+  await page.getByRole('button',{name:'依赖图',exact:true}).click()
+  await expect(page.locator('.flow-canvas')).toBeVisible()
+})
+
 test('diagnostic errors remain visible', async ({ page }) => {
   await page.route('**/diagnostics', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
   await page.goto('/console/workflows')

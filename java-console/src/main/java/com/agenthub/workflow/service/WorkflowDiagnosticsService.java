@@ -31,7 +31,7 @@ public class WorkflowDiagnosticsService {
         var rows = jdbc.queryForList("SELECT status FROM workspace_execution WHERE tenant_id=? AND id=?", tenant, execution);
         if (rows.isEmpty()) throw new NoSuchElementException("Execution not found");
         var runs = jdbc.queryForList("""
-                SELECT DISTINCT ON (node_id) node_id AS "nodeId",status,attempt,
+                SELECT DISTINCT ON (node_id) node_id AS "nodeId",agent_id AS "agentId",recorded_at AS timestamp,status,attempt,
                   CASE WHEN status='failed' THEN COALESCE(error_type,'UNKNOWN') END AS "errorType"
                 FROM workflow_node_run WHERE execution_id=? ORDER BY node_id,attempt DESC
                 """, execution);
@@ -41,7 +41,7 @@ public class WorkflowDiagnosticsService {
 
     public Map<String, Object> get(long tenantId, long executionId) {
         List<Map<String, Object>> executions = jdbc.queryForList(
-                "SELECT id,status,definition_snapshot::text AS snapshot FROM workspace_execution WHERE id=? AND tenant_id=?", executionId, tenantId);
+                "SELECT id,status,created_by,started_at,completed_at,definition_snapshot->>'snapshotVersion' AS snapshot_version,definition_snapshot::text AS snapshot FROM workspace_execution WHERE id=? AND tenant_id=?", executionId, tenantId);
         if (executions.isEmpty()) throw new NoSuchElementException("Execution not found");
         Map<String, String> types = new HashMap<>();
         try {
@@ -66,6 +66,11 @@ public class WorkflowDiagnosticsService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("executionId", executionId);
         result.put("status", executions.getFirst().get("status"));
+        // See docs/status-contract.md. Only project safe snapshot metadata.
+        result.put("initiatorId", executions.getFirst().get("created_by"));
+        result.put("startedAt", executions.getFirst().get("started_at"));
+        result.put("completedAt", executions.getFirst().get("completed_at"));
+        result.put("snapshotVersion", executions.getFirst().get("snapshot_version"));
         result.put("graph", snapshotGraph(executions.getFirst().get("snapshot")));
         result.put("nodeRuns", runs);
         result.put("failures", currentFailures(runs));

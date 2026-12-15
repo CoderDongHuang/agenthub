@@ -5,6 +5,15 @@ import org.springframework.mock.env.MockEnvironment;
 import static org.junit.jupiter.api.Assertions.*;
 
 class WorkflowFailureInjectionTest {
+    @Test void drillIsOptInAndDoesNotUseAnExecutionWorker() {
+        var env = new MockEnvironment().withProperty("diagnostics.failure-injection.nodes.result", "TIMEOUT");
+        env.setActiveProfiles("test");
+        var drill = new WorkflowDrillController(new WorkflowFailureInjection(true, env));
+        var data = drill.run("result").getData();
+        assertEquals(true, data.get("sandbox"));
+        assertEquals("TIMEOUT", data.get("errorType"));
+        assertEquals(409, drill.run("absent").getCode());
+    }
     @Test void rejectsProductionMixedAndUnspecifiedProfiles() {
         for (String[] profiles : new String[][] { {}, {"prod"}, {"production"}, {"dev", "prod"} }) {
             MockEnvironment env = new MockEnvironment();
