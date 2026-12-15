@@ -45,6 +45,13 @@ class WorkflowPostgresTest {
             traces.consent(7, 2, 1, true);
             UUID authorized = traces.start(7L, "authorized", 1L, null, "demo", "test", "private");
             traces.capture(authorized, 7L, 2L, "contact test@example.com");
+            assertTrue(traces.canInspect(7,2,authorized,false));
+            assertTrue(traces.canInspect(7,3,authorized,true));
+            assertFalse(traces.canInspect(8,2,authorized,true));
+            assertFalse(traces.canInspect(7,3,authorized,false));
+            assertFalse(traces.visibleTrace(7,3,authorized,false).containsKey("spans"));
+            assertTrue(traces.visibleList(7,3,false,100).stream().allMatch(row -> row.get("session_id") == null));
+            assertTrue(traces.visibleTrace(7,2,authorized,false).containsKey("spans"));
             traces.finish(authorized, "success", Map.of(), 10, "password: private");
             assertEquals("contact [EMAIL]", traces.excerptFor(7, 2, authorized, false).get("request_summary"));
             assertEquals("[REDACTED]", traces.excerptFor(7, 3, authorized, true).get("response_summary"));

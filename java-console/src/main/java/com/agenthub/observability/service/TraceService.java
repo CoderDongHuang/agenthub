@@ -56,6 +56,8 @@ public class TraceService {
 
     public void capture(UUID id, Long tenant, Long owner, String message) {
         if (owner == null || owner <= 0) return;
+        if (jdbc.update("UPDATE execution_trace SET owner_id=? WHERE trace_id=? AND tenant_id=? AND owner_id IS NULL",
+                owner, id, tenant) != 1) return;
         jdbc.update("""
                 INSERT INTO trace_excerpt(trace_id,tenant_id,owner_id,agent_id,expires_at,request_summary)
                 SELECT t.trace_id,c.tenant_id,c.owner_id,c.agent_id,c.expires_at,?
@@ -139,6 +141,33 @@ public class TraceService {
                 latency_ms=?,completed_at=NOW() WHERE trace_id=?
                 """, status, m.inputs(), m.outputs(), m.cost(), m.source(), m.cost() == null ? "unknown" : "estimated_usd",
                 m.error() != null, m.error(), m.retries(), m.cancelled() ? 1 : 0, Math.max(0, latency), id);
+    }
+
+    public boolean canInspect(long tenant, long actor, UUID trace, boolean admin) {
+        return Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM execution_trace t WHERE t.tenant_id=? AND t.trace_id=?
+                AND (? OR t.owner_id=? OR EXISTS (
+                  SELECT 1 FROM workflow_node_run n JOIN workspace_execution e ON e.id=n.execution_id
+                  JOIN workspace_resource r ON r.id=e.resource_id WHERE n.trace_id=t.trace_id
+                  AND e.tenant_id=t.tenant_id AND r.tenant_id=t.tenant_id AND (e.created_by=? OR r.created_by=?))))
+                """, Boolean.class, tenant, trace, admin, actor, actor, actor));
+    }
+
+    public Map<String,Object> visibleTrace(long tenant, long actor, UUID id, boolean admin) {
+        if (canInspect(tenant, actor, id, admin)) return get(tenant, id);
+        var rows = jdbc.queryForList("SELECT trace_id,agent_id,status,started_at,completed_at,true AS \"summaryOnly\" FROM execution_trace WHERE tenant_id=? AND trace_id=?", tenant, id);
+        if (rows.isEmpty()) throw new NoSuchElementException("Trace not found");
+        return rows.getFirst();
+    }
+
+    public List<Map<String,Object>> visibleList(long tenant, long actor, boolean admin, int limit) {
+        if (admin) return list(tenant, limit);
+        return jdbc.queryForList("""
+                SELECT trace_id,agent_id,status,started_at,completed_at,latency_ms,
+                       CASE WHEN owner_id=? THEN model END AS model,
+                       CASE WHEN owner_id=? THEN session_id END AS session_id
+                FROM execution_trace WHERE tenant_id=? ORDER BY started_at DESC LIMIT ?
+                """, actor, actor, tenant, Math.max(1, Math.min(limit,100)));
     }
 
     public List<Map<String, Object>> list(Long tenantId, int limit) {
@@ -261,13 +290,15 @@ public class TraceService {
                 INSERT INTO trace_feedback(tenant_id,trace_id,user_id,rating,comment)
                 VALUES (?,?,?,?,?) ON CONFLICT (tenant_id,trace_id,user_id)
                 DO UPDATE SET rating=EXCLUDED.rating,comment=EXCLUDED.comment,created_at=NOW()
-                """, tenantId, traceId, userId, rating, redact(truncate(comment)));
+                """, tenantId, traceId, userId, rating, excerpt(comment));
         return jdbc.queryForMap("SELECT id,trace_id,rating,comment,created_at FROM trace_feedback WHERE tenant_id=? AND trace_id=? AND user_id=?",
                 tenantId, traceId, userId);
     }
 
     public List<Map<String, Object>> feedback(Long tenantId, UUID traceId) {
-        return jdbc.queryForList("SELECT id,trace_id,user_id,rating,comment,created_at FROM trace_feedback WHERE tenant_id=? AND trace_id=? ORDER BY created_at DESC", tenantId, traceId);
+        var rows = jdbc.queryForList("SELECT id,trace_id,user_id,rating,comment,created_at FROM trace_feedback WHERE tenant_id=? AND trace_id=? ORDER BY created_at DESC", tenantId, traceId);
+        rows.forEach(row -> row.put("comment", excerpt(Objects.toString(row.get("comment"), ""))));
+        return rows;
     }
 
     public void recordOperational(UUID traceId, long firstTokenLatencyMs, int retries, int cancellations, int queueDepth, boolean providerError) {

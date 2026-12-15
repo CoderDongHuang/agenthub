@@ -122,8 +122,7 @@ public class ChatController {
                             }
                             if (response.getType() == ExecutionResponse.Type.ERROR) {
                                 executionFailed.set(true);
-                                log.warn("Agent runtime returned an error: agentId={}, sessionId={}, detail={}",
-                                        agentId, sessionId, data);
+                                log.warn("Agent runtime returned an error: agentId={}, traceId={}", agentId, traceId);
                                 data = "Agent 执行失败，请检查模型配置或稍后重试。";
                             }
                             if (response.getType() == ExecutionResponse.Type.TOOL_START) {

@@ -118,9 +118,18 @@ public class ProductCapabilityController {
         return ApiResponse.ok(traces.excerptFor(user.tenantId(), user.userId(), traceId, request.isUserInRole("ADMIN")));
     }
 
+    private boolean traceAdmin() {
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        return auth != null && auth.getAuthorities().stream().anyMatch(a -> "ROLE_ADMIN".equals(a.getAuthority()));
+    }
+
+    private boolean inspect(UUID id) {
+        return traces.canInspect(user.tenantId(), user.userId(), id, traceAdmin());
+    }
+
     @GetMapping("/traces")
     public ApiResponse<List<Map<String, Object>>> traceList(@RequestParam(defaultValue = "50") int limit) {
-        return ApiResponse.ok(traces.list(user.tenantId(), limit));
+        return ApiResponse.ok(traces.visibleList(user.tenantId(), user.userId(), traceAdmin(), limit));
     }
 
     @GetMapping("/traces/summary")
@@ -130,7 +139,7 @@ public class ProductCapabilityController {
 
     @GetMapping("/traces/{traceId}")
     public ApiResponse<Map<String, Object>> trace(@PathVariable UUID traceId) {
-        return ApiResponse.ok(traces.get(user.tenantId(), traceId));
+        return ApiResponse.ok(traces.visibleTrace(user.tenantId(), user.userId(), traceId, traceAdmin()));
     }
 
     @GetMapping("/observability/overview")
@@ -140,12 +149,14 @@ public class ProductCapabilityController {
 
     @PostMapping("/observability/traces/{traceId}/replay")
     public ApiResponse<Map<String, Object>> replay(@PathVariable UUID traceId) {
+        if (!inspect(traceId)) return ApiResponse.error(404, "Trace not found");
         return ApiResponse.ok(traces.replay(user.tenantId(), traceId));
     }
 
     @PostMapping("/observability/traces/{traceId}/feedback")
     public ApiResponse<Map<String, Object>> feedback(@PathVariable UUID traceId,
                                                      @RequestBody Map<String, Object> body) {
+        if (!inspect(traceId)) return ApiResponse.error(404, "Trace not found");
         return ApiResponse.ok(traces.addFeedback(user.tenantId(), user.userId(), traceId,
                 Integer.parseInt(String.valueOf(body.getOrDefault("rating", 0))),
                 String.valueOf(body.getOrDefault("comment", ""))));
@@ -153,6 +164,7 @@ public class ProductCapabilityController {
 
     @GetMapping("/observability/traces/{traceId}/feedback")
     public ApiResponse<List<Map<String, Object>>> feedback(@PathVariable UUID traceId) {
+        if (!inspect(traceId)) return ApiResponse.error(404, "Trace not found");
         return ApiResponse.ok(traces.feedback(user.tenantId(), traceId));
     }
 
