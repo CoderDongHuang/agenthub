@@ -38,6 +38,15 @@ class WorkflowPostgresTest {
             assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, execution));
             assertEquals("artifact", jdbc.queryForObject("SELECT result->'steps'->1->'output'->>'message' FROM workspace_execution WHERE id=?", String.class, execution));
             assertEquals(2, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=?", Integer.class, execution));
+            assertEquals("artifact", jdbc.queryForObject("SELECT artifact->>'message' FROM workflow_node_run WHERE execution_id=? AND node_id='entry'", String.class, execution));
+            jdbc.update("UPDATE workspace_execution SET status='queued',result=jsonb_set(result,'{steps}','[]'::jsonb),next_attempt_at=NOW() WHERE id=?", execution);
+            jdbc.update("DELETE FROM workflow_execution_event WHERE execution_id=? AND node_id='out' AND event_type='node_completed'", execution);
+            doThrow(new AssertionError("Completed top-level node was executed again")).when(injection).check("entry");
+            service.processQueuedExecutions();
+            assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, execution));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='entry'", Integer.class, execution));
+            assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_execution_event WHERE execution_id=? AND node_id='out' AND event_type='node_completed'", Integer.class, execution));
+            reset(injection);
             Map<String, Object> failing = Map.of("nodes", List.of(Map.of("id", "a", "type", "unsupported", "agentId", 1), Map.of("id", "b", "type", "unsupported", "agentId", 2), Map.of("id", "c", "type", "unsupported", "agentId", 3)), "edges", List.of());
             jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(failing), workflow);
             long failed = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "failure").get("executionId")).longValue();

@@ -253,6 +253,22 @@ public class WorkflowAutomationService {
             String nodeId = text(node.getOrDefault("id", index + 1));
             String type = text(node.getOrDefault("type", "unknown"));
             if (outputs.containsKey(nodeId)) continue;
+            List<Map<String, Object>> saved = jdbc.queryForList(
+                    "SELECT artifact::text AS artifact FROM workflow_node_run WHERE execution_id=? AND node_id=? " +
+                            "AND status='completed' AND artifact IS NOT NULL ORDER BY attempt DESC LIMIT 1",
+                    executionId, nodeId);
+            if (!saved.isEmpty()) {
+                Map<String, Object> artifact = parseMap(saved.getFirst().get("artifact"));
+                outputs.put(nodeId, artifact);
+                replaceStep(steps, index, step(node, index, "completed", artifact));
+                Integer completionEvents = jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM workflow_execution_event WHERE execution_id=? AND node_id=? AND event_type='node_completed'",
+                        Integer.class, executionId, nodeId);
+                if (completionEvents != null && completionEvents == 0)
+                    event(executionId, nodeId, "node_completed", Map.of("recovered", true));
+                persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
+                continue;
+            }
             if (!graph.active(nodeId, outputs)) {
                 Map<String, Object> skipped = step(node, index, "skipped", Map.of());
                 replaceStep(steps, index, skipped);
@@ -275,6 +291,7 @@ public class WorkflowAutomationService {
                 failureInjection.check(nodeId);
                 Map<String, Object> nodeInput = graph.input(node, input, outputs);
                 output = executeNode(executionId, tenantId, execution, nodeInput, node, 0);
+                completeNode(executionId, node, execution, output);
             } catch (Exception exception) {
                 String errorType = errorType(exception, type);
                 Map<String, Object> failed = step(node, index, "failed", Map.of());
@@ -294,7 +311,6 @@ public class WorkflowAutomationService {
             outputs.put(nodeId, outputMap(output));
             Map<String, Object> completed = step(node, index, "completed", output);
             replaceStep(steps, index, completed);
-            recordNode(executionId, node, execution, "completed", null);
             event(executionId, nodeId, "node_completed", completed);
             persistResult(executionId, workerId, index + 1, "running", execution, steps, null);
         }
