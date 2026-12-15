@@ -16,7 +16,7 @@ const tx = (zh: string, english: string) => en.value ? english : zh
 const diagnosticsActionLabel = computed(() => en.value ? 'Run diagnostics' : '运行诊断')
 
 const loading = ref(false)
-const activeTab = ref('versions')
+const activeTab = ref(new URLSearchParams(location.search).get('tab')==='diagnostics' ? 'diagnostics' : 'versions')
 const agents = ref<any[]>([])
 const selectedAgentId = ref<number | null>(null)
 const versions = ref<any[]>([])

@@ -288,7 +288,21 @@ async function load() {
     const response = await api.get('/workspace/workflow') as any
     if (response.code !== 200) throw new Error(response.message)
     resources.value = response.data || []
-    if (resources.value[0]) await selectWorkflow(resources.value[0].id)
+    const query = new URLSearchParams(location.search)
+    const requested = query.get('workflow')
+    const target = requested ? resources.value.find(r=>String(r.id)===requested) : resources.value[0]
+    if (requested && !target) throw new Error('指定工作流不可用')
+    if (target) await selectWorkflow(target.id)
+    const run = query.get('execution')
+    if (requested && run) {
+      const match = executions.value.find(e=>String(e.id)===run)
+      if (!match) {
+        editDefinition()
+        throw new Error('指定运行不在可用记录中')
+      }
+      executionId.value=match.id
+      await loadDiagnostics()
+    }
   } catch (error: any) {
     ElMessage.error(error?.message || '工作流读取失败')
   } finally {
@@ -581,8 +595,8 @@ onMounted(load)
     <section class="failure-list" aria-label="节点诊断">
       <h2>节点诊断</h2>
       <p v-if="diagnosticError" role="alert">{{ diagnosticError }}</p>
-      <table v-if="summaryOnly"><thead><tr><th>节点</th><th>状态</th><th>错误类型</th></tr></thead>
-        <tbody><tr v-for="run in diagnostics" :key="run.nodeId"><td>{{ run.nodeId }}</td><td><StatusBadge :status="run.status" /></td><td>{{ run.errorType || '—' }}</td></tr></tbody>
+      <table v-if="summaryOnly"><thead><tr><th>节点</th><th>Agent</th><th>状态</th><th>错误类型</th><th>时间</th><th>上游来源</th></tr></thead>
+        <tbody><tr v-for="run in diagnostics" :key="run.nodeId"><td>{{ run.nodeId }}</td><td>{{ run.agentId ?? '—' }}</td><td><StatusBadge :status="run.status" /></td><td>{{ run.errorType || '—' }}</td><td>{{ run.timestamp || '未知' }}</td><td>{{ sources(run.upstreamInputSource) }}</td></tr></tbody>
       </table>
       <p v-else-if="!failedNodes.length">{{ diagnosticError ? '数据尚不可用' : executionId ? '当前没有失败节点记录' : '暂无执行记录' }}</p>
       <table v-else><thead><tr><th>节点</th><th>Agent</th><th>错误类型</th><th>时间</th><th>尝试</th><th>缺失字段</th><th>建议</th></tr></thead>

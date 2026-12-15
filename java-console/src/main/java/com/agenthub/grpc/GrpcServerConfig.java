@@ -2,7 +2,8 @@ package com.agenthub.grpc;
 
 import com.agenthub.grpc.stub.HealthCheckGrpc;
 import io.grpc.Server;
-import io.grpc.ServerBuilder;
+import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
+import java.net.InetSocketAddress;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
@@ -19,6 +20,8 @@ public class GrpcServerConfig {
     private static final Logger log = LoggerFactory.getLogger(GrpcServerConfig.class);
 
     private final int port;
+    @Value("${grpc.server.address:0.0.0.0}")
+    private String address;
     private final HealthCheckServiceImpl healthCheckService;
     private Server server;
 
@@ -31,7 +34,7 @@ public class GrpcServerConfig {
 
     @PostConstruct
     public void start() throws IOException {
-        server = ServerBuilder.forPort(port)
+        server = NettyServerBuilder.forAddress(new InetSocketAddress(address, port))
                 .addService(healthCheckService)
                 .build()
                 .start();

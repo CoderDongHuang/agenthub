@@ -4,6 +4,9 @@ import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ArrowRight, CircleCheck, Connection, Document, Operation, Plus, Refresh, Tools } from '@element-plus/icons-vue'
 import api from '../../api'
+import StatusBadge from '../../components/StatusBadge.vue'
+const issues = ref<{id:string;title:string;status:string}[]>()
+const approvals = ref<{id:number}[]>()
 
 const router = useRouter()
 const { locale } = useI18n()
@@ -62,6 +65,7 @@ function formatTime(value?: string) {
 }
 
 async function fetchOverview() {
+  if (loading.value) return
   loading.value = true
   loadError.value = ''
   try {
@@ -70,6 +74,11 @@ async function fetchOverview() {
     if (!data || !data.agents || !data.governance || !data.usage || !data.runtime || !Array.isArray(data.recentActivity))
       throw new Error('Incomplete overview response')
     overview.value = data
+    const [checks, pending] = await Promise.allSettled([api.get('/product/diagnostics'),api.get('/approvals/pending?size=3')])
+    const all = checks.status==='fulfilled' && checks.value.data?.checks
+    issues.value = Array.isArray(all) ? all.filter(c=>c.status!=='pass') : undefined
+    const tasks = pending.status==='fulfilled' && pending.value.data?.content
+    approvals.value = Array.isArray(tasks) ? tasks : undefined
     lastUpdated.value = new Date()
   } catch {
     loadError.value = '工作台数据读取失败，请检查连接后重试。'
@@ -99,6 +108,18 @@ onMounted(fetchOverview)
       <article v-for="metric in metricItems" :key="metric.key"><div class="metric-top"><router-link :to="metric.key==='approvals'?'/console/approvals':'/console/workflows'">{{ metric.label }}</router-link><el-icon><component :is="metric.icon" /></el-icon></div><strong>{{ metric.value }}</strong><small>{{ metric.note }}</small></article>
     </section>
 
+    <section class="work-queue" aria-label="当前待办">
+      <div><h3>运行跟进</h3>
+        <p v-if="!overview.observations?.recent?.length">{{ overview.observations?.recent ? '暂无需跟进的运行' : '数据尚不可用' }}</p>
+        <router-link v-for="run in overview.observations?.recent" :key="run.id" :to="{path:'/console/workflows',query:{workflow:run.resource_id,execution:run.id}}"><StatusBadge :status="run.status" /> {{ run.name }} #{{ run.id }}</router-link>
+      </div>
+      <div><h3>配置诊断</h3><p v-if="!issues?.length">{{ issues ? '暂无配置问题' : '数据尚不可用' }}</p>
+        <router-link v-for="issue in issues?.slice(0,4)" :key="issue.id" to="/console/operations?tab=diagnostics">{{ issue.title }} · {{ issue.status }}</router-link>
+      </div>
+      <div><h3>审批待办</h3><p v-if="!approvals?.length">{{ approvals ? '暂无待审批任务' : '数据尚不可用' }}</p>
+        <router-link v-for="task in approvals" :key="task.id" to="/console/approvals">审批单 #{{ task.id }}</router-link>
+      </div>
+    </section>
     <div class="operations-grid">
       <section class="usage-panel">
         <div class="panel-head"><div><span>最近 7 天</span><h2>Token 使用趋势</h2></div><strong>{{ formatNumber(totalTokens) }}<small>本月 Token</small></strong></div>
@@ -133,6 +154,11 @@ onMounted(fetchOverview)
 </template>
 
 <style scoped>
+.work-queue {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));gap:18px;padding:16px 0;font-size:13px;border-bottom:1px solid var(--console-line)}
+.work-queue h3 {font-size:14px;margin:0 0 8px}
+.work-queue a {display:block;padding:6px 0;overflow-wrap:anywhere;color:var(--text-1)}
+.work-queue a:hover {text-decoration:underline}
+.work-queue p {color:var(--console-muted)}
 .updated-at { color: var(--console-muted); font-size: 12px; }
 .overview-error { padding: 16px; color: var(--console-red); border: 1px solid currentColor; }
 .status-banner { min-height: 180px; padding: 30px; display: grid; grid-template-columns: 1fr .75fr; gap: 50px; background: #171916; color: white; }

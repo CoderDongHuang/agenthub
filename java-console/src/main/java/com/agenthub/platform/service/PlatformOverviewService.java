@@ -77,6 +77,15 @@ public class PlatformOverviewService {
                   AND s.span_type IN ('model','tool') AND s.status IN ('completed','success','failed')
                 GROUP BY s.span_type ORDER BY s.span_type
                 """, tenant));
+        counts.put("recent", jdbc.queryForList("""
+                SELECT id, resource_id, name, status FROM (
+                  SELECT e.id,e.resource_id,r.name,e.status,
+                    row_number() OVER (PARTITION BY e.status ORDER BY e.updated_at DESC,e.id DESC) AS position
+                  FROM workspace_execution e JOIN workspace_resource r ON r.id=e.resource_id AND r.tenant_id=e.tenant_id
+                  WHERE e.tenant_id=? AND r.resource_type='workflow' AND (e.status IN ('running','waiting_for_approval')
+                    OR (e.status IN ('failed','partial_failed') AND e.completed_at>=now()-interval '24 hours'))
+                ) recent WHERE position<=3 ORDER BY position,status
+                """, tenant));
         return counts;
     }
 

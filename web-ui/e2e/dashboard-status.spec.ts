@@ -26,6 +26,18 @@ test('observed failures are separate from unavailable measurements', async ({ pa
   await expect(page.locator('.usage-foot')).not.toContainText('USD')
 })
 
+test('dashboard links a failure to its exact workflow and run on mobile', async ({page})=>{
+  await page.setViewportSize({width:390,height:844})
+  await page.route('**/api/platform/overview', route=>route.fulfill({json:{code:200,data:{...overview,observations:{recent:[{resource_id:12,id:2,name:'回归工作流',status:'failed'}]}}}}))
+  await page.route('**/api/workspace/workflow',route=>route.fulfill({json:{code:200,data:[{id:12,name:'回归工作流',config:{nodes:[]}}]}}))
+  await page.route('**/12/executions',route=>route.fulfill({json:{code:200,data:[{id:3,status:'completed'},{id:2,status:'failed'}]}}))
+  await page.route('**/2/diagnostics',route=>route.fulfill({json:{code:200,data:{summaryOnly:true,nodeRuns:[{nodeId:'calculate',status:'failed',errorType:'POLICY_REJECTED'}]}}}))
+  await page.goto('/console/dashboard')
+  await page.getByRole('link',{name:/回归工作流/}).click()
+  await expect(page.locator('.run-head')).toContainText('#2')
+  await expect(page.locator('.failure-list')).toContainText('POLICY_REJECTED')
+})
+
 test('failed overview hides default metrics and recovers after refresh', async ({ page }) => {
   await page.route('**/api/platform/overview', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
   await page.goto('/console/dashboard')

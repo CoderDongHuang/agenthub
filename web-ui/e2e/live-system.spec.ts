@@ -63,7 +63,7 @@ test.describe.serial('AgentMesh live system in Microsoft Edge', () => {
     expect(executionPayload.code, executionPayload.message).toBe(200)
     expect(executionPayload.data?.executionId || executionPayload.data?.id).toBeTruthy()
     await expect(page.getByText('流程执行完成')).toBeVisible({ timeout: 100_000 })
-    await expect(page.locator('.workflow-summary').getByText('completed', { exact: true })).toBeVisible()
+    await expect(page.locator('.run-head')).toContainText('已完成')
     expect(consoleErrors).toEqual([])
   })
 
@@ -88,7 +88,7 @@ test.describe.serial('AgentMesh live system in Microsoft Edge', () => {
     const payload = await (await executionResponse).json()
     expect(payload.code, payload.message).toBe(200)
     await expect(page.getByText('流程执行完成')).toBeVisible({ timeout: 100_000 })
-    await expect(page.locator('.workflow-summary').getByText('completed', { exact: true })).toBeVisible()
+    await expect(page.locator('.run-head')).toContainText('已完成')
     expect(consoleErrors).toEqual([])
   })
 })

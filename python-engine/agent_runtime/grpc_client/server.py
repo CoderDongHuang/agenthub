@@ -101,7 +101,8 @@ class GrpcServer:
             ToolRegistryServicer(self.tool_executor), self.server
         )
 
-        self.server.add_insecure_port(f"0.0.0.0:{GRPC_LISTEN_PORT}")
+        host = os.getenv('PYTHON_GRPC_BIND', '0.0.0.0')
+        self.server.add_insecure_port(f"{host}:{GRPC_LISTEN_PORT}")
         await self.server.start()
         log.info(f"Python gRPC Server (aio) started on port {GRPC_LISTEN_PORT}")
 
