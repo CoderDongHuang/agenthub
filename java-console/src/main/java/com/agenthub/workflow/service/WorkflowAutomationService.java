@@ -424,6 +424,7 @@ public class WorkflowAutomationService {
         String sessionId = "workflow-" + executionId + "-" + sha256(text(node.get("id"))).substring(0, 20) + "-" + execution.get("attempt_count");
         UUID traceId = traces.start(tenantId, sessionId, agentId, longValue(snapshot.get("id")),
                 text(agentConfig.get("model")), "workflow_snapshot", null);
+        traces.capture(traceId, tenantId, longValue(execution.get("created_by")), message);
         jdbc.update("UPDATE workflow_node_run SET trace_id=?,agent_version_id=?,agent_version=?,model=? WHERE execution_id=? AND node_id=? AND attempt=?",
                 traceId, longValue(snapshot.get("id")), intValue(snapshot.get("version"), 0), text(agentConfig.get("model")),
                 executionId, text(node.get("id")), intValue(execution.get("attempt_count"), 1));

@@ -107,6 +107,17 @@ public class ProductCapabilityController {
         return ApiResponse.ok(evaluations.listRuns(user.tenantId(), limit));
     }
 
+    @PutMapping("/traces/consent/{agentId}")
+    public ApiResponse<Map<String, Boolean>> consent(@PathVariable Long agentId, @RequestParam boolean enabled) {
+        traces.consent(user.tenantId(), user.userId(), agentId, enabled);
+        return ApiResponse.ok(Map.of("enabled", enabled));
+    }
+
+    @GetMapping("/traces/{traceId}/excerpt")
+    public ApiResponse<Map<String, Object>> excerpt(@PathVariable UUID traceId, jakarta.servlet.http.HttpServletRequest request) {
+        return ApiResponse.ok(traces.excerptFor(user.tenantId(), user.userId(), traceId, request.isUserInRole("ADMIN")));
+    }
+
     @GetMapping("/traces")
     public ApiResponse<List<Map<String, Object>>> traceList(@RequestParam(defaultValue = "50") int limit) {
         return ApiResponse.ok(traces.list(user.tenantId(), limit));

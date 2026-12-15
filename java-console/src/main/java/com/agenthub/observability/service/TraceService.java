@@ -36,6 +36,55 @@ public class TraceService {
         return traceId;
     }
 
+    @org.springframework.transaction.annotation.Transactional
+    public void consent(long tenant, long owner, long agent, boolean enabled) {
+        if (agent <= 0) throw new IllegalArgumentException("Invalid agent");
+        if (enabled) jdbc.update("""
+                INSERT INTO trace_consent VALUES (?,?,?,now()+interval '1 hour')
+                ON CONFLICT (tenant_id,owner_id,agent_id) DO UPDATE SET expires_at=excluded.expires_at
+                """, tenant, owner, agent);
+        else jdbc.update("DELETE FROM trace_consent WHERE tenant_id=? AND owner_id=? AND agent_id=?", tenant, owner, agent);
+        jdbc.update("INSERT INTO trace_consent_audit(tenant_id,actor_id,agent_id,action) VALUES (?,?,?,?)",
+                tenant, owner, agent, enabled ? "grant" : "revoke");
+    }
+
+    @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 300000)
+    public void expireExcerpts() {
+        jdbc.update("DELETE FROM trace_excerpt WHERE expires_at<=now()");
+        jdbc.update("DELETE FROM trace_consent WHERE expires_at<=now()");
+    }
+
+    public void capture(UUID id, Long tenant, Long owner, String message) {
+        if (owner == null || owner <= 0) return;
+        jdbc.update("""
+                INSERT INTO trace_excerpt(trace_id,tenant_id,owner_id,agent_id,expires_at,request_summary)
+                SELECT t.trace_id,c.tenant_id,c.owner_id,c.agent_id,c.expires_at,?
+                FROM execution_trace t JOIN trace_consent c USING(tenant_id,agent_id)
+                WHERE t.trace_id=? AND t.tenant_id=? AND c.owner_id=? AND c.expires_at>now()
+                FOR KEY SHARE OF c
+                """, excerpt(message), id, tenant, owner);
+    }
+
+    private String excerpt(String value) {
+        if (value == null) return "";
+        if (Pattern.compile("(?i)password|secret|token|authorization|api[ _-]?key|bearer|private key|密码|密钥|口令|[{}]").matcher(value).find())
+            return "[REDACTED]";
+        String safe = redact(value).toString().replaceAll("[A-Za-z0-9_+/=-]{20,}|[0-9]{6,}", "[REDACTED]");
+        return safe.substring(0, safe.offsetByCodePoints(0, Math.min(160, safe.codePointCount(0, safe.length()))));
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public Map<String, Object> excerptFor(long tenant, long actor, UUID id, boolean admin) {
+        var rows = jdbc.queryForList("""
+                SELECT agent_id,request_summary,response_summary,expires_at FROM trace_excerpt
+                WHERE tenant_id=? AND trace_id=? AND (owner_id=? OR ?) AND expires_at>now() FOR SHARE
+                """, tenant, id, actor, admin);
+        if (rows.isEmpty()) throw new NoSuchElementException("Trace excerpt not found");
+        jdbc.update("INSERT INTO trace_consent_audit(tenant_id,actor_id,agent_id,action,trace_id) VALUES (?,?,?,'read',?)",
+                tenant, actor, rows.getFirst().get("agent_id"), id);
+        return rows.getFirst();
+    }
+
     public void addSpan(UUID traceId, String type, String name, String status, Object input, Object output,
                         Object metadata, long durationMs) {
         jdbc.update("INSERT INTO execution_span(trace_id,span_type,name,status,input,output,metadata,completed_at,duration_ms) " +
@@ -79,6 +128,8 @@ public class TraceService {
 
     public void finish(UUID id, String status, Map<String, String> metadata, long latency, String output) {
         Measurement m = Measurement.parse(metadata);
+        if (output != null) jdbc.update("UPDATE trace_excerpt SET response_summary=? WHERE trace_id=? AND expires_at>now()",
+                excerpt(output), id);
         if (m.cancelled()) status = "cancelled";
         addSpan(id, "model", "Model response", status, Map.of(), Map.of("content", truncate(output)),
                 m.inputs() == null ? Map.of() : Map.of("inputTokens", m.inputs(), "outputTokens", m.outputs()), latency);

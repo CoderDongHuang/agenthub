@@ -86,6 +86,7 @@ public class ChatController {
         Map<String, String> telemetry = new java.util.concurrent.ConcurrentHashMap<>();
         UUID traceId = traceService.start(currentUser.tenantId(), sessionId, agentId, version.id(), model,
                 route.reason(), message);
+        traceService.capture(traceId, tenantNumber, Long.valueOf(userId), message);
         traceService.recordOperational(traceId, 0, 0, 0,
                 executor instanceof ThreadPoolExecutor pool ? pool.getQueue().size() : 0, false);
 
@@ -217,6 +218,7 @@ public class ChatController {
         Instant traceStarted = Instant.now();
         UUID traceId = traceService.start(currentUser.tenantId(), sessionId, agentId, version.id(), route.model(),
                 route.reason(), message);
+        traceService.capture(traceId, tenantNumber, Long.valueOf(userId), message);
         traceService.recordOperational(traceId, 0, 0, 0,
                 executor instanceof ThreadPoolExecutor pool ? pool.getQueue().size() : 0, false);
 

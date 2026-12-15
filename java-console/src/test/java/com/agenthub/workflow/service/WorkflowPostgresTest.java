@@ -40,6 +40,20 @@ class WorkflowPostgresTest {
             assertNull(missing.get("input_tokens"));
             assertNull(missing.get("provider_error_type"));
             assertEquals("cancelled", missing.get("status"));
+            traces.capture(unknown, 7L, 2L, "private");
+            assertThrows(NoSuchElementException.class, () -> traces.excerptFor(7, 2, unknown, true));
+            traces.consent(7, 2, 1, true);
+            UUID authorized = traces.start(7L, "authorized", 1L, null, "demo", "test", "private");
+            traces.capture(authorized, 7L, 2L, "contact test@example.com");
+            traces.finish(authorized, "success", Map.of(), 10, "password: private");
+            assertEquals("contact [EMAIL]", traces.excerptFor(7, 2, authorized, false).get("request_summary"));
+            assertEquals("[REDACTED]", traces.excerptFor(7, 3, authorized, true).get("response_summary"));
+            assertThrows(NoSuchElementException.class, () -> traces.excerptFor(7, 3, authorized, false));
+            assertThrows(NoSuchElementException.class, () -> traces.excerptFor(8, 2, authorized, true));
+            assertFalse(traces.get(7L, authorized).toString().contains("contact"));
+            traces.consent(7, 2, 1, false);
+            assertEquals(0, jdbc.queryForObject("SELECT count(*) FROM trace_excerpt", Integer.class));
+            assertEquals(4, jdbc.queryForObject("SELECT count(*) FROM trace_consent_audit", Integer.class));
             PythonAgentClient runtime = mock(PythonAgentClient.class);
             WorkflowFailureInjection injection = mock(WorkflowFailureInjection.class);
             WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection,
