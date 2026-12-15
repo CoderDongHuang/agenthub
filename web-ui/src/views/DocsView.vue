@@ -40,7 +40,12 @@ interface TocItem { id: string; title: string; level: number }
 const route = useRoute()
 const router = useRouter()
 const { locale } = useI18n()
+const tasks = ['配置并发布 Agent','建立工作流并验证产物交接','在隔离环境触发故障','定位失败节点和上游来源','按规则建议修复','重新运行并对比最新尝试']
+const checked = ref<number[]>([])
+const docStatus = ref('')
 const docs: DocItem[] = [
+  { no: '17', title: '诊断验收清单', desc: '实现证据、CI 和待验收边界。', file: 'diagnostics-acceptance.md', category: '运维', time: '5 分钟', icon: Document },
+  { no: '18', title: '运行状态契约', desc: '状态映射与异常标记。', file: 'status-contract.md', category: '参考', time: '3 分钟', icon: Document },
   { no: '00', title: '工作流使用与故障演练', desc: '工单输入交接、Agent 接入、隔离故障注入与真实验证边界。', file: 'workflow-diagnostics.md', category: '入门', time: '15 分钟', icon: Reading },
   { no: '15', title: '文档状态与角色入口', desc: '按角色查找文档，区分已实现能力、规划和历史记录。', file: 'README.md', category: '参考', time: '3 分钟', icon: Document },
   { no: '16', title: '工作流验证记录', desc: '本轮实际执行的测试、证据位置和未验证范围。', file: 'verification-2026-12-15.md', category: '运维', time: '5 分钟', icon: Document },
@@ -173,7 +178,10 @@ async function openDoc(doc: DocItem, updateRoute = true) {
   try {
     const response = await fetch(`/docs/${encodeURIComponent(doc.file)}`)
     if (!response.ok) throw new Error(`HTTP ${response.status}`)
-    html.value = renderMarkdown(await response.text())
+    const source = await response.text()
+    if (selected.value?.file !== doc.file) return
+    docStatus.value = source.split('\n')[2]?.match(/implemented|planned|deprecated/)?.[0] || '未标记'
+    html.value = renderMarkdown(source)
     await nextTick()
   } catch (cause) {
     error.value = `文档加载失败：${cause instanceof Error ? cause.message : '未知错误'}`
@@ -235,7 +243,7 @@ onMounted(() => {
       <template v-if="!selected">
         <section class="docs-hero">
           <div><span class="site-kicker">AgentMesh 手册</span><h1>从第一次运行，<br>到真实业务接入。</h1><p>这里不是功能清单。每篇文档都给出可执行步骤、配置位置、请求示例和验证方式。</p></div>
-          <aside><span>推荐起点</span><strong>快速开始</strong><p>启动 PostgreSQL、Redis、Java、Python 和 Web，完成第一次真实对话。</p><button @click="openDoc(docs[0])">开始阅读 <el-icon><ArrowRight /></el-icon></button></aside>
+          <aside><span>推荐起点</span><strong>工作流使用与故障演练</strong><p>完成输入交接、定位失败节点并对比修复结果。</p><button @click="openDoc(docs.find(doc=>doc.file==='workflow-diagnostics.md')!)">开始阅读 <el-icon><ArrowRight /></el-icon></button></aside>
         </section>
         <section class="quickstart-lab">
           <div class="quickstart-copy"><span class="site-kicker">3 MINUTE QUICK START</span><h2>一段代码，确认网关已经可用。</h2><p>切换调用方式、复制示例，然后向当前本地 Java Gateway 发送真实请求。预览不会泄露 CSRF Token 的具体值。</p><ol><li><span>01</span><strong>启动三端服务</strong><small>Java :8080 · Python :8000 · Vue :5173</small></li><li><span>02</span><strong>获取安全令牌</strong><small>验证会话与网关链路</small></li><li><span>03</span><strong>进入工作台</strong><small>创建并测试第一个 Agent</small></li></ol></div>
@@ -260,7 +268,12 @@ onMounted(() => {
           <nav><button v-for="doc in docs" :key="doc.file" :class="{ active: selected.file === doc.file }" @click="openDoc(doc)"><span>{{ doc.no }}</span>{{ doc.title }}</button></nav>
         </aside>
         <article class="reader-content" @click="handleReaderClick">
-          <div class="reader-meta"><span>{{ selected.category }}</span><b>最后校对：2026-08-14</b><a :href="`/docs/${encodeURIComponent(selected.file)}`" target="_blank">原始文件 <el-icon><TopRight /></el-icon></a></div>
+          <div class="reader-meta"><span>{{ selected.category }}</span><b v-if="!loading && !error">{{ docStatus }}</b><a :href="`/docs/${encodeURIComponent(selected.file)}`" target="_blank">原始文件 <el-icon><TopRight /></el-icon></a></div>
+          <fieldset v-if="selected.file==='workflow-diagnostics.md' && !loading && !error">
+            <legend>演练自查 {{ checked.length }}/{{ tasks.length }}</legend>
+            <label v-for="(task,index) in tasks" :key="task" style="display:block;padding:5px"><input v-model="checked" type="checkbox" :value="index"> {{ task }}</label>
+            <router-link to="/console/agents" target="_blank">Agent</router-link> · <router-link to="/console/workflows" target="_blank">工作流</router-link>
+          </fieldset>
           <div v-if="loading" class="reader-state">正在读取文档...</div>
           <div v-else-if="error" class="reader-error">{{ error }}</div>
           <div v-else class="markdown-body" v-html="html" />

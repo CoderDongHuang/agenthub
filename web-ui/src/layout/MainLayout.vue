@@ -31,21 +31,21 @@ let previousPendingApprovals = 0
 const groupsZh = [
   { label: '构建', items: [
     { path: '/console/dashboard', title: '工作台', hint: '运行概览与待办', icon: DataAnalysis },
-    { path: '/console/agents', title: 'Agent', hint: '构建、测试与发布', icon: Operation },
     { path: '/console/workflows', title: '流程编排', hint: '多 Agent 工作流', icon: Share },
+    { path: '/console/agents', title: 'Agent', hint: '构建、测试与发布', icon: Operation },
     { path: '/console/knowledge', title: '知识库', hint: 'RAG 数据资产', icon: Collection },
     { path: '/console/tools', title: '工具与插件', hint: '运行时能力目录', icon: Tools },
     { path: '/console/ecosystem', title: '平台生态', hint: 'SDK、MCP 与开发者网关', icon: Promotion },
   ] },
   { label: '运营', items: [
-    { path: '/console/operations', title: '发布与运行', hint: '版本、评测、Trace 与诊断', icon: Operation },
+    { path: '/console/approvals', title: '审批中心', hint: '高风险动作卡点', icon: CircleCheck, badge: true },
+    { path: '/console/operations', title: '运行与诊断', hint: '版本、评测、Trace 与诊断', icon: Operation },
     { path: '/console/channels', title: '渠道接入', hint: '消息与 API 分发', icon: Connection },
     { path: '/console/analytics', title: '用量分析', hint: 'Token、延迟与成本', icon: DataAnalysis },
   ] },
   { label: '治理', items: [
     { path: '/console/governance', title: '企业治理', hint: '身份、密钥、合规与恢复', icon: OfficeBuilding },
     { path: '/console/guardrails', title: '安全护栏', hint: '输入输出策略', icon: Lock },
-    { path: '/console/approvals', title: '审批中心', hint: '高风险动作卡点', icon: CircleCheck, badge: true },
     { path: '/console/audit', title: '审计记录', hint: '全链路追溯', icon: Document },
     { path: '/console/users', title: '成员与权限', hint: '组织访问控制', icon: User },
   ] },
@@ -53,21 +53,21 @@ const groupsZh = [
 const groupsEn = [
   { label: 'BUILD', items: [
     { path: '/console/dashboard', title: 'Dashboard', hint: 'Runtime overview and tasks', icon: DataAnalysis },
-    { path: '/console/agents', title: 'Agents', hint: 'Build, test and publish', icon: Operation },
     { path: '/console/workflows', title: 'Workflows', hint: 'Multi-Agent orchestration', icon: Share },
+    { path: '/console/agents', title: 'Agents', hint: 'Build, test and publish', icon: Operation },
     { path: '/console/knowledge', title: 'Knowledge', hint: 'RAG data assets', icon: Collection },
     { path: '/console/tools', title: 'Tools & Plugins', hint: 'Runtime capability catalog', icon: Tools },
     { path: '/console/ecosystem', title: 'Platform Ecosystem', hint: 'SDK, MCP and developer gateway', icon: Promotion },
   ] },
   { label: 'OPERATE', items: [
-    { path: '/console/operations', title: 'Release & Runtime', hint: 'Versions, evals, traces and diagnostics', icon: Operation },
+    { path: '/console/approvals', title: 'Approvals', hint: 'High-risk action gates', icon: CircleCheck, badge: true },
+    { path: '/console/operations', title: 'Run & Diagnostics', hint: 'Versions, evals, traces and diagnostics', icon: Operation },
     { path: '/console/channels', title: 'Channels', hint: 'Message and API delivery', icon: Connection },
     { path: '/console/analytics', title: 'Analytics', hint: 'Tokens, latency and cost', icon: DataAnalysis },
   ] },
   { label: 'GOVERN', items: [
     { path: '/console/governance', title: 'Enterprise Governance', hint: 'Identity, keys, compliance and recovery', icon: OfficeBuilding },
     { path: '/console/guardrails', title: 'Guardrails', hint: 'Input and output policies', icon: Lock },
-    { path: '/console/approvals', title: 'Approvals', hint: 'High-risk action gates', icon: CircleCheck, badge: true },
     { path: '/console/audit', title: 'Audit Log', hint: 'End-to-end traceability', icon: Document },
     { path: '/console/users', title: 'Members & Access', hint: 'Organization access control', icon: User },
   ] },
@@ -207,6 +207,7 @@ onBeforeUnmount(() => {
       </nav>
 
       <div class="console-sidebar__footer">
+        <button title="Docs" @click="navigate('/docs')"><el-icon><Document /></el-icon><span v-if="!collapsed">{{ locale==='en-US'?'Docs':'文档' }}</span></button>
         <button @click="navigate('/')"><el-icon><House /></el-icon><span v-if="!collapsed">产品主页</span><el-icon v-if="!collapsed" class="footer-tail"><TopRight /></el-icon></button>
         <button v-if="collapsed" aria-label="展开侧栏" @click="collapsed = false"><el-icon><ArrowRight /></el-icon></button>
         <div v-if="!collapsed" class="sidebar-user">

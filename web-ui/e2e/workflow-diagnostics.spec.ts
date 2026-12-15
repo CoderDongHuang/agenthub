@@ -198,9 +198,20 @@ test('a successful retry clears only its historical failure', async ({ page }) =
 
 test('the reproducible workflow tutorial is served from the docs page', async ({ page }) => {
   await page.goto('/docs?doc=workflow-diagnostics.md')
+  await page.getByRole('checkbox',{name:'配置并发布 Agent'}).check()
+  await expect(page.getByText('演练自查 1/6')).toBeVisible()
+  await expect(page.locator('.reader-meta')).toContainText('implemented')
   await expect(page.getByRole('heading', { name: '完成一次成功交接', exact: true })).toBeVisible()
   await expect(page.getByRole('heading', { name: '安全故障演练', exact: true })).toBeVisible()
   await expect(page.getByText('diagnostics.failure-injection.enabled=true', { exact: false }).first()).toBeVisible()
+})
+
+test('retry and approval resume are legal; restart after cancellation is flagged', async ({page})=>{
+  const events=['node_failed','node_retrying','node_started','node_waiting_for_approval','node_started','node_cancelled','node_running'].map((eventType,id)=>({id,sequence:id,nodeId:'later',eventType}))
+  await page.route('**/9/diagnostics',route=>route.fulfill({json:{code:200,data:{events,nodeRuns:[{nodeId:'later',status:'cancelled',attempt:2}]}}}))
+  await page.goto('/console/workflows')
+  await expect(page.locator('.execution-timeline [role=alert]')).toHaveCount(1)
+  await expect(page.locator('.execution-timeline [role=alert]')).toContainText('node_cancelled → node_running')
 })
 
 test('manual retry requires confirmation and sends an explicit side-effect acknowledgment', async ({ page }) => {

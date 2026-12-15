@@ -23,11 +23,11 @@ export function anomalies(events: Array<{ id: number; nodeId?: string | number; 
   const alerts = new Map<number, string>()
   for (const e of events) {
     const key = e.nodeId == null ? 'execution' : `node:${e.nodeId}`
-    const raw = e.status || e.eventType
-    const value = raw.toLowerCase().replace(/^node_/, '')
-    if (completed.has(key) && ['started', 'running', 'queued', 'retrying'].includes(value))
+    const raw = e.status || e.eventType || ''
+    const value = raw.toLowerCase().replace(/^(node|execution)_/, '')
+    if (completed.has(key) && ['started', 'running', 'queued', 'retrying', 'waiting_for_approval', 'pending_approval', 'failed'].includes(value))
       alerts.set(e.id, `${completed.get(key)} → ${raw}`)
-    if (value === 'completed') completed.set(key, raw)
+    if (['completed','cancelled','canceled'].includes(value)) completed.set(key, raw)
   }
   return alerts
 }
