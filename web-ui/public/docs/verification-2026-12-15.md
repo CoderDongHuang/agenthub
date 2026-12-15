@@ -37,6 +37,6 @@
 
 工作流 token/cost 当前是占位值 0，不代表供应商计费数据。首次文本延迟是本地观测值，不代表供应商原生首 token 指标。供应商重试、取消和错误遥测仍需补齐。系统没有对外部调用在进程崩溃后的不确定副作用作 exactly-once 保证。
 
-曾尝试完整 Playwright 套件。依赖真实服务的 live-system.spec.ts 因登录停留在 /login 而失败，本地没有配置完整 Java、Python 和数据服务组合。此次可重复验收使用两个隔离规格，共 10 项通过，CI 也只运行这两个隔离规格。
+首次尝试真实服务测试时，本地服务未完整配置。随后在独立 PostgreSQL、Redis、Java、Python 和 Vite 实例上重新运行 live-system.spec.ts，3 项通过，覆盖登录、桌面和移动端、新建并执行工单交接流程，以及工作流调用真实 Python calculator 工具。测试不调用付费模型或外部渠道。CI 当前仍仅运行两个隔离规格。
 
 Java 集成测试未设置 WORKFLOW_TEST_JDBC_URL 时会跳过。本轮已显式设置该变量并连接独立测试容器，未连接或修改用户业务数据库。

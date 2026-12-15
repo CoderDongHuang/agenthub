@@ -62,6 +62,8 @@ npm run dev -- --host 127.0.0.1
 
 打开 http://127.0.0.1:5173。Java 健康检查为 http://127.0.0.1:8080/actuator/health。端口占用时检查实际 Vite 输出，并同步 AGENTHUB_CORS_ORIGINS。
 
+多项目共存时，Java 可设置 SERVER_PORT、GRPC_SERVER_PORT、PYTHON_GRPC_PORT 和 PYTHON_RUNTIME_URL，Python 可设置 JAVA_CONSOLE_URL、JAVA_GRPC_ADDRESS、PYTHON_GRPC_PORT 和 REDIS_URL。设置 AGENTHUB_LOAD_DOTENV=false 可禁止 Python 加载根目录 .env。Vite 可设置 VITE_JAVA_PROXY_TARGET 和 VITE_PYTHON_PROXY_TARGET，代理目标应指向同一组隔离服务。浏览器来源需要加入 Java 的 AGENTHUB_CORS_ORIGINS。
+
 ## 完成一次成功交接
 
 1. 登录后打开“流程编排”，点击“新建流程”。默认创建“工单输入交接”，包含 request 和 result 两个节点。

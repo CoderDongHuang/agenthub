@@ -4,6 +4,7 @@ Java Console 通过 gRPC 调用此服务来执行 Agent
 """
 import logging
 import asyncio
+import os
 import time
 
 import grpc
@@ -17,7 +18,7 @@ from agent_runtime.grpc_client import agent_hub_pb2, agent_hub_pb2_grpc
 
 log = logging.getLogger(__name__)
 
-GRPC_LISTEN_PORT = 9091
+GRPC_LISTEN_PORT = int(os.getenv("PYTHON_GRPC_PORT", "9091"))
 
 
 class AgentExecutionServicer(agent_hub_pb2_grpc.AgentExecutionServicer):

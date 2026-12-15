@@ -2,6 +2,7 @@
 gRPC 客户端 — 连接 Java Console 的 gRPC Server
 """
 import logging
+import os
 
 import grpc
 
@@ -10,7 +11,7 @@ from agent_runtime.grpc_client import agent_hub_pb2, agent_hub_pb2_grpc
 log = logging.getLogger(__name__)
 
 # gRPC Server 地址（开发环境）
-GRPC_SERVER_ADDRESS = "localhost:9090"
+GRPC_SERVER_ADDRESS = os.getenv("JAVA_GRPC_ADDRESS", "localhost:9090")
 
 _grpc_client: "GrpcClient | None" = None
 

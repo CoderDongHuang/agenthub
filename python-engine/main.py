@@ -12,7 +12,7 @@ from pathlib import Path
 
 # 自动加载 .env 文件（项目根目录）
 _dotenv_path = Path(__file__).parent.parent / ".env"
-if _dotenv_path.exists():
+if os.getenv("AGENTHUB_LOAD_DOTENV", "true").lower() == "true" and _dotenv_path.exists():
     try:
         from dotenv import load_dotenv
         load_dotenv(_dotenv_path)
