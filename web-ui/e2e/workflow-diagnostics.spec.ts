@@ -35,6 +35,25 @@ test('highlights actual node identity and lists every failure', async ({ page })
   expect(sizes[0]).toBeLessThanOrEqual(sizes[1]!)
 })
 
+test('nested drafts save a new template reference without changing the execution', async ({ page }) => {
+  let saved: any
+  await page.route('**/api/product/workflows/templates', route => {
+    saved = route.request().postDataJSON()
+    return route.fulfill({ json: { code: 200, data: { id: 88 } } })
+  })
+  await page.goto('/console/workflows')
+  await page.getByRole('button', { name: '编辑定义', exact: true }).click()
+  await page.locator('.node-palette button').filter({ hasText: '子流程' }).click()
+  await page.getByText('编辑子流程', { exact: true }).click()
+  await page.getByLabel('节点名称').fill('新入口')
+  await page.getByText('保存子流程版本', { exact: true }).click()
+  await expect(page.getByText('编辑子流程', { exact: true })).toBeVisible()
+  expect(saved.config.nodes[0].title).toBe('新入口')
+  const request = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/workflow/1'))
+  await page.getByText('保存草稿', { exact: true }).click()
+  expect((await request).postDataJSON().config.nodes.at(-1).templateId).toBe(88)
+})
+
 test('diagnostic errors remain visible', async ({ page }) => {
   await page.route('**/diagnostics', route => route.fulfill({ status: 503, json: { message: 'unavailable' } }))
   await page.goto('/console/workflows')

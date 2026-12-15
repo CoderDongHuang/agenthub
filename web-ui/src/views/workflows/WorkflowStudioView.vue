@@ -11,6 +11,41 @@ type NodeType = 'entry' | 'agent' | 'approval' | 'tool' | 'output' | 'branch' | 
 type NodeId = string | number
 interface FlowNode { id: NodeId; type: NodeType; title: string; detail: string; x: number; y: number; agentId?: number; prompt?: string; toolName?: string; inputRefs?: Array<{ fromNodeId: NodeId; outputKey: string }> }
 interface FlowEdge { source: NodeId; target: NodeId; condition?: string; kind?: 'control' | 'input' }
+interface FlowNode { templateId?: number }
+interface Template extends WorkflowResource { template_key?: string }
+const parents = ref<Array<{ resource: WorkflowResource; node: FlowNode }>>([])
+
+async function enterChild() {
+  if (!workflow.value || executionId.value || saving.value || parents.value.length >= 5) return
+  const node = selected.value
+  saving.value = true
+  try {
+    let child: Template
+    if (node.templateId) {
+      const response = await api.get('/product/workflows/templates') as any
+      const template = (response.data as Template[])?.find(item => item.id === node.templateId)
+      if (!template) throw new Error('子流程模板不可用')
+      child = JSON.parse(JSON.stringify(template))
+    } else {
+      child = { id: 0, name: node.title, description: '', status: 'draft', updated_at: '', config: {
+        nodes: [{ id: 'in', type: 'entry', title: '子流程入口', detail: '', x: 40, y: 80 }], edges: [] } }
+    }
+    parents.value.push({ resource: workflow.value, node })
+    workflow.value = child
+    nodes.value = child.config.nodes ||= []
+    selectedId.value = nodes.value[0]?.id ?? 1
+  } catch (error: any) { ElMessage.error(error.message || '读取子流程失败') }
+  finally { saving.value = false }
+}
+
+function leaveChild(templateId?: number) {
+  const parent = parents.value.pop()
+  if (!parent) return
+  if (templateId) parent.node.templateId = templateId
+  workflow.value = parent.resource
+  nodes.value = parent.resource.config.nodes || []
+  selectedId.value = parent.node.id
+}
 interface WorkflowResource { id: number; name: string; description: string; status: string; updated_at: string; config: { version?: number; nodes?: FlowNode[]; edges?: FlowEdge[] } }
 interface WorkflowExecution { id: number; status: string; started_at: string; result: { steps?: Array<{ nodeId: NodeId; status: string; errorType?: string }> } }
 interface NodeRun { nodeId: NodeId; agentId?: number; status: string; errorType?: string; timestamp?: string; attempt: number; missingFields: string[]; upstreamInputSource?: string; ruleId?: string; suggestedAction?: string; traceId?: string; agentVersion?: number; model?: string }
@@ -114,7 +149,7 @@ function updateInputRefs(event: Event) {
 
 async function selectWorkflow(id: number) {
   workflow.value = resources.value.find(item => item.id === id) || null
-  nodes.value = workflow.value?.config.nodes || []
+  nodes.value = workflow.value ? (workflow.value.config.nodes ||= []) : []
   selectedId.value = nodes.value[0]?.id || 1
   executions.value = []
   executionId.value = undefined
@@ -202,9 +237,20 @@ async function waitForExecution(executionId: number) {
   throw new Error('流程仍在后台执行，请稍后刷新查看结果')
 }
 async function save() {
-  if (!workflow.value || saving.value) return false
+  if (!workflow.value || saving.value || executionId.value) return false
   saving.value = true
   try {
+    if (nodes.value.some(node => node.type === 'subflow' && !node.templateId)) throw new Error('请先保存子流程')
+    if (parents.value.length) {
+      const child = workflow.value as Template
+      const response = await api.post('/product/workflows/templates', {
+        name: child.name, templateKey: child.template_key, description: child.description, config: child.config,
+      }) as any
+      if (response.code !== 200 || !response.data?.id) throw new Error(response.message || '子流程保存失败')
+      leaveChild(response.data.id)
+      ElMessage.success('已生成子流程版本，请保存父流程')
+      return true
+    }
     const response = await api.put(`/workspace/workflow/${workflow.value.id}`, {
       name: workflow.value.name,
       description: workflow.value.description,
@@ -213,6 +259,7 @@ async function save() {
     }) as any
     if (response.code !== 200) throw new Error(response.message || '保存失败')
     workflow.value = response.data
+    nodes.value = response.data.config.nodes || []
     const index = resources.value.findIndex(item => item.id === workflow.value?.id)
     if (index >= 0) resources.value[index] = response.data
     ElMessage.success('流程草稿已保存到工作区')
@@ -228,14 +275,14 @@ function addApproval() {
   addNode('approval', '人工复核', '等待人工审批')
 }
 function addNode(type: NodeType, title: string, detail: string) {
-  const id = 'node-' + crypto.randomUUID()
+  const id = 'n-' + crypto.randomUUID().slice(0, 12)
   const previous = nodes.value.at(-1)
   if (workflow.value?.config.edges && previous) workflow.value.config.edges.push({ source: previous.id, target: id })
   nodes.value.push({ id, type, title, detail, x: 40 + (nodes.value.length % 4) * 220, y: 60 + Math.floor(nodes.value.length / 4) * 160 })
   selectedId.value = id
 }
 async function runFlow() {
-  if (running.value || !workflow.value) return
+  if (running.value || !workflow.value || parents.value.length) return
   running.value = true
   try {
     if (!(await save())) return
@@ -268,7 +315,11 @@ onMounted(load)
   <div class="console-page workflow-page" v-loading="loading">
     <div class="console-page-head">
       <div class="console-page-head__copy"><span>多 Agent 协作</span><h1>流程编排</h1><p>把 Agent、工具、判断与人工审批组成一条可观察、可复用的业务流程。</p></div>
-      <div class="console-page-actions"><button class="console-secondary" @click="createWorkflow"><el-icon><Plus /></el-icon> 新建流程</button><button class="console-secondary" :disabled="saving || !workflow || Boolean(executionId)" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || !workflow || Boolean(executionId)" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
+      <div v-if="parents.length" class="console-page-actions">
+        <button class="console-secondary" :disabled="saving" @click="leaveChild()">放弃并返回</button>
+        <button class="console-primary" :disabled="saving" @click="save"><el-icon><Check /></el-icon>保存子流程版本</button>
+      </div>
+      <div v-else class="console-page-actions"><button class="console-secondary" :disabled="saving" @click="createWorkflow"><el-icon><Plus /></el-icon> 新建流程</button><button class="console-secondary" :disabled="saving || !workflow || Boolean(executionId)" @click="save"><el-icon><Check /></el-icon> {{ saving ? '保存中' : '保存草稿' }}</button><button class="console-primary" :disabled="running || saving || !workflow || Boolean(executionId)" @click="runFlow"><el-icon><VideoPlay /></el-icon> {{ running ? '正在执行' : '运行流程' }}</button></div>
     </div>
 
     <section class="workflow-summary">
@@ -278,7 +329,8 @@ onMounted(load)
       <div><span>最近执行</span><strong>{{ lastExecution?.status || '暂无' }}</strong><small>{{ lastExecution?.started_at || '尚未产生执行记录' }}</small></div>
     </section>
 
-    <section class="execution-controls">
+    <section v-if="parents.length" class="execution-controls">{{ parents.map(item => item.resource.name).join(' / ') }} / {{ workflow?.name }}</section>
+    <section v-else class="execution-controls" :inert="saving">
       <el-select :model-value="workflow?.id" placeholder="选择工作流" aria-label="选择工作流" @change="selectWorkflow"><el-option v-for="item in resources" :key="item.id" :value="item.id" :label="item.name" /></el-select>
       <el-select v-model="executionId" placeholder="选择执行记录" aria-label="选择执行记录" @change="loadDiagnostics"><el-option v-for="item in executions" :key="item.id" :value="item.id" :label="'#' + item.id + ' · ' + item.status" /></el-select>
       <el-input v-model="message" aria-label="业务输入" placeholder="业务输入" />
@@ -296,10 +348,11 @@ onMounted(load)
         <button class="console-secondary" :disabled="transitioning" @click="transitionExecution('reject', node.nodeId)"><el-icon><Close /></el-icon>拒绝</button>
       </div>
     </section>
-    <div class="studio-shell">
+    <div class="studio-shell" :inert="saving">
       <aside class="node-palette" :inert="Boolean(executionId)">
         <div class="studio-title"><span>添加节点</span><small>单击添加到画布</small></div>
-        <button @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
+        <button v-if="!parents.length" @click="addApproval"><el-icon><CircleCheck /></el-icon><span><strong>人工审批</strong><small>在高风险动作前暂停</small></span><el-icon><Plus /></el-icon></button>
+        <button v-if="parents.length < 5" @click="addNode('subflow', '子流程', '子流程')"><el-icon><Connection /></el-icon><strong>子流程</strong><el-icon><Plus /></el-icon></button>
         <button @click="addNode('agent', '处理请求', 'Agent')"><el-icon><SetUp /></el-icon><span><strong>Agent</strong><small>处理业务输入</small></span><el-icon><Plus /></el-icon></button>
         <button @click="addNode('output', '处理结果', '输出')"><el-icon><Promotion /></el-icon><span><strong>输出</strong><small>返回节点产物</small></span><el-icon><Plus /></el-icon></button>
       </aside>
@@ -318,6 +371,7 @@ onMounted(load)
       <aside v-if="canvasNodes.length" class="property-panel">
         <div class="studio-title"><span>节点设置</span><small>#{{ selected.id }}</small></div>
         <fieldset :disabled="Boolean(executionId)">
+        <button v-if="selected.type === 'subflow' && !executionId" class="console-secondary" @click="enterChild">编辑子流程</button>
         <label><span>节点名称</span><input v-model="selected.title" /></label>
         <label><span>说明</span><textarea v-model="selected.detail" rows="3" /></label>
         <label v-if="selected.type === 'agent'"><span>Agent ID</span><input v-model.number="selected.agentId" type="number" min="1" /></label>
