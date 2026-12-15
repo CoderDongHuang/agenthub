@@ -385,7 +385,7 @@ public class WorkflowAutomationService {
                 failed.put("upstreamInputSource", node.getOrDefault("inputRefs", List.of()));
                 recordNode(executionId, node, attemptExecution, "failed", errorType);
                 event(executionId, nodeId, "execution_error", failed);
-                if (retry < 2 && "TIMEOUT".equals(errorType) && "NONE".equals(node.get("sideEffect"))) {
+                if (retry < 2 && "TIMEOUT".equals(errorType) && retrySafe(node)) {
                     event(executionId, nodeId, "node_retry_scheduled", Map.of("attempt", firstAttempt + retry + 1));
                     try { Thread.sleep(200L << retry); }
                     catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); return new NodeResult(index, nodeId, failed, null, true); }
@@ -420,9 +420,14 @@ public class WorkflowAutomationService {
         };
     }
 
+    private boolean retrySafe(Map<String, Object> node) {
+        return "NONE".equals(node.get("sideEffect")) ||
+                ("tool".equals(node.get("type")) && "IDEMPOTENT".equals(node.get("sideEffect")));
+    }
+
     private String reserveDispatch(Long executionId, Map<String, Object> execution, Map<String, Object> node) {
         UUID id = UUID.nameUUIDFromBytes((executionId + ":" + node.get("id")).getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        if ("NONE".equals(node.get("sideEffect"))) return id.toString();
+        if (retrySafe(node)) return id.toString();
         int reserved = jdbc.update("""
                 UPDATE workflow_node_run SET dispatch_id=? WHERE execution_id=? AND node_id=? AND attempt=?
                 AND dispatch_id IS NULL AND status='running' AND EXISTS (
@@ -512,11 +517,14 @@ public class WorkflowAutomationService {
         try {
             HttpRequest request = HttpRequest.newBuilder(URI.create(runtimeUrl + "/internal/tools/execute"))
                     .header("Idempotency-Key", dispatchId)
+                    .header("X-Tool-Side-Effect", text(node.getOrDefault("sideEffect", "NON_IDEMPOTENT")))
                     .timeout(Duration.ofSeconds(30)).header("Content-Type", "application/json")
                     .header("X-Internal-Token", internalToken).header("X-Tenant-Id", String.valueOf(tenantId))
                     .POST(HttpRequest.BodyPublishers.ofString(json(Map.of("toolName", toolName, "arguments", arguments))))
                     .build();
             HttpResponse<String> raw = http.send(request, HttpResponse.BodyHandlers.ofString());
+            if (raw.statusCode() == 504) throw new java.net.http.HttpTimeoutException("Tool runtime timed out");
+            if (raw.statusCode() == 409) throw new SecurityException("Tool policy or dispatch conflict");
             if (raw.statusCode() != 200) throw new IllegalStateException("Tool runtime returned HTTP " + raw.statusCode());
             Map<String, Object> response = parseMap(raw.body());
             if (!"ok".equals(response.get("status"))) throw new IllegalStateException("Tool execution failed");

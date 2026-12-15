@@ -190,7 +190,8 @@ class WorkflowPostgresTest {
             assertTrue(mapper.writeValueAsString(diagnostics.get(7L, crash)).contains("\"requiresReconciliation\":true"));
             verifyNoInteractions(runtime);
             jdbc.update("INSERT INTO tool_definition(tenant_id,tool_name,tool_code,description,side_effect) VALUES (7,'read','read','Test read tool','NONE')");
-            Map<String, Object> toolDefinition = Map.of("nodes", List.of(Map.of("id", "read", "type", "tool", "toolName", "read", "sideEffect", "NON_IDEMPOTENT"),
+            jdbc.update("INSERT INTO tool_definition(tenant_id,tool_name,tool_code,description,side_effect) VALUES (7,'sync','sync','Test sync tool','IDEMPOTENT')");
+            Map<String, Object> toolDefinition = Map.of("nodes", List.of(Map.of("id", "sync", "type", "tool", "toolName", "sync"), Map.of("id", "read", "type", "tool", "toolName", "read", "sideEffect", "NON_IDEMPOTENT"),
                     Map.of("id", "send", "type", "tool", "toolName", "unregistered", "sideEffect", "NONE")), "edges", List.of());
             jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(toolDefinition), workflow);
             doThrow(new java.util.concurrent.TimeoutException()).when(injection).check(anyString());
@@ -201,6 +202,7 @@ class WorkflowPostgresTest {
             assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, toolExecution));
             assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='read'", Integer.class, toolExecution));
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='send'", Integer.class, toolExecution));
+            assertEquals(3, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='sync'", Integer.class, toolExecution));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

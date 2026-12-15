@@ -300,7 +300,21 @@ async def execute_internal_tool(request: Request):
     executor = get_tool_executor()
     if executor.get_tool(tool_name) is None:
         return JSONResponse(status_code=404, content={"status": "error", "message": "Tool not found"})
-    result = await executor.execute(tool_name, arguments)
+    from agent_runtime.core.tool_receipt import DispatchConflict, invoke_once
+    policy = executor.get_tool(tool_name).side_effect
+    expected = request.headers.get('X-Tool-Side-Effect')
+    if expected != policy:
+        return JSONResponse(status_code=409, content={'status': 'policy_mismatch'})
+    if policy == 'IDEMPOTENT':
+        try:
+            tenant = int(request.headers['X-Tenant-Id'])
+            result = await invoke_once(tenant, request.headers['Idempotency-Key'], tool_name, arguments, executor.execute)
+        except (KeyError, ValueError, DispatchConflict):
+            return JSONResponse(status_code=409, content={'status': 'dispatch_conflict'})
+    else:
+        result = await executor.execute(tool_name, arguments)
+    if result.startswith(f"Error: Tool '{tool_name}' timed out after "):
+        return JSONResponse(status_code=504, content={'status': 'timeout'})
     if result.startswith("Error:"):
         return JSONResponse(status_code=422, content={"status": "error", "message": result})
     return {"status": "ok", "toolName": tool_name, "result": result}
