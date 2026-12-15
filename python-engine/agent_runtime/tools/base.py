@@ -14,6 +14,7 @@ class AgentTool:
     rate_limit: int = 0      # 0 = 不限制
     timeout: int = 30        # 秒
     category: str = "通用"
+    side_effect: str = "NON_IDEMPOTENT"
 
     async def execute(self, **kwargs) -> Any:
         """执行工具（子类必须实现）"""
@@ -27,6 +28,7 @@ def tool(
     rate_limit: int = 0,
     timeout: int = 30,
     category: str = "通用",
+    side_effect: str = "NON_IDEMPOTENT",
 ):
     """
     工具注册装饰器
@@ -38,11 +40,14 @@ def tool(
                 ...
     """
     def decorator(cls):
+        if side_effect not in {"NONE", "IDEMPOTENT", "NON_IDEMPOTENT"}:
+            raise ValueError("Invalid tool side_effect declaration")
         cls.name = name
         cls.description = description
         cls.risk_level = risk_level
         cls.rate_limit = rate_limit
         cls.timeout = timeout
         cls.category = category
+        cls.side_effect = side_effect
         return cls
     return decorator

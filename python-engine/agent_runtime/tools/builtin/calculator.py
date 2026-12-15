@@ -6,6 +6,7 @@ class CalculatorTool(AgentTool):
     name = "calculator"
     description = "Execute mathematical calculations. Input a math expression like 2+3*4."
     risk_level = "low"
+    side_effect = "NONE"
     category = "通用"
 
     async def execute(self, expression: str) -> str:

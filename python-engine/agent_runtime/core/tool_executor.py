@@ -52,6 +52,8 @@ class ToolExecutor:
 
     def register(self, tool: AgentTool):
         """注册一个工具"""
+        if tool.side_effect not in {"NONE", "IDEMPOTENT", "NON_IDEMPOTENT"}:
+            raise ValueError("Invalid tool side_effect declaration")
         name = tool.name
         self._tools[name] = tool
         log.info(f"工具已注册: {name} (risk={tool.risk_level})")
@@ -73,8 +75,8 @@ class ToolExecutor:
         try:
             self._sandbox.validate(tool_name, args)
         except SandboxViolation as exc:
-            log.warning("Sandbox blocked tool %s: %s", tool_name, exc)
-            return f"Error: Sandbox policy blocked tool call — {exc}"
+            log.warning("Sandbox blocked tool %s", tool_name)
+            return "Error: Sandbox policy blocked tool call"
 
         # 限流检查
         if tool.rate_limit > 0:
@@ -84,7 +86,7 @@ class ToolExecutor:
             self._call_counts[tool_name] = count + 1
 
         try:
-            log.info(f"Execute tool: {tool_name}({args})")
+            log.info("Execute tool: %s (side_effect=%s)", tool_name, tool.side_effect)
             async with self._concurrency:
                 result = await asyncio.wait_for(
                     tool.execute(**args),
@@ -95,8 +97,8 @@ class ToolExecutor:
             log.error(f"Tool timeout: {tool_name} ({tool.timeout}s)")
             return f"Error: Tool '{tool_name}' timed out after {tool.timeout}s"
         except Exception as e:
-            log.error(f"Tool execution failed: {tool_name} — {e}")
-            return f"Error: Tool execution failed — {e}"
+            log.error("Tool execution failed: %s (%s)", tool_name, type(e).__name__)
+            return "Error: Tool execution failed"
 
     def get_json_schemas(self) -> List[Dict[str, Any]]:
         """获取所有工具的 OpenAI Function Calling JSON Schema"""

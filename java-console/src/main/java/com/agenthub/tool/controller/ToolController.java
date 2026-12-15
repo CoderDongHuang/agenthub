@@ -36,6 +36,9 @@ public class ToolController {
     @PostMapping("/register")
     public ApiResponse<Map<String, Object>> register(@RequestBody Map<String, Object> body) {
         String toolCode = (String) body.getOrDefault("toolCode", "");
+        String sideEffect = String.valueOf(body.getOrDefault("sideEffect", "NON_IDEMPOTENT"));
+        if (!Set.of("NONE", "IDEMPOTENT", "NON_IDEMPOTENT").contains(sideEffect))
+            return ApiResponse.error(400, "Invalid sideEffect declaration");
         String jsonSchema = toJsonString(body.getOrDefault("jsonSchema", "{}"));
 
         Integer count = jdbc.queryForObject(
@@ -45,7 +48,7 @@ public class ToolController {
         if (count != null && count > 0) {
             jdbc.update(
                     "UPDATE tool_definition SET tool_name=?, description=?, category=?, risk_level=?, rate_limit=?, " +
-                            "timeout_seconds=?, json_schema=?::jsonb, updated_at=NOW() WHERE tenant_id=? AND tool_code=?",
+                            "timeout_seconds=?, json_schema=?::jsonb, side_effect=?, updated_at=NOW() WHERE tenant_id=? AND tool_code=?",
                     body.getOrDefault("toolName", ""),
                     body.getOrDefault("description", ""),
                     body.getOrDefault("category", "General"),
@@ -53,12 +56,13 @@ public class ToolController {
                     body.getOrDefault("rateLimit", 0),
                     body.getOrDefault("timeoutSeconds", 30),
                     jsonSchema,
+                    sideEffect,
                     currentUser.tenantId(), toolCode
             );
         } else {
             jdbc.update(
                     "INSERT INTO tool_definition (tenant_id, tool_name, tool_code, description, category, risk_level, " +
-                            "rate_limit, timeout_seconds, json_schema, status) VALUES (?,?,?,?,?,?,?,?,?::jsonb,'active')",
+                            "rate_limit, timeout_seconds, json_schema, side_effect, status) VALUES (?,?,?,?,?,?,?,?,?::jsonb,?,'active')",
                     currentUser.tenantId(),
                     body.getOrDefault("toolName", ""),
                     toolCode,
@@ -67,7 +71,8 @@ public class ToolController {
                     body.getOrDefault("riskLevel", "low"),
                     body.getOrDefault("rateLimit", 0),
                     body.getOrDefault("timeoutSeconds", 30),
-                    jsonSchema
+                    jsonSchema,
+                    sideEffect
             );
         }
         return ApiResponse.ok(Map.of("toolCode", toolCode, "status", "registered"));

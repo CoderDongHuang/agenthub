@@ -93,6 +93,16 @@ class WorkflowPostgresTest {
             assertEquals("completed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, recovering));
             assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM workflow_node_run WHERE execution_id=? AND node_id='sub/entry'", Integer.class, recovering));
             assertFalse(mapper.writeValueAsString(diagnostics.get(7L, recovering)).contains("persisted artifact"));
+            jdbc.update("INSERT INTO tool_definition(tenant_id,tool_name,tool_code,description,side_effect) VALUES (7,'read','read','Test read tool','NONE')");
+            Map<String, Object> toolDefinition = Map.of("nodes", List.of(Map.of("id", "read", "type", "tool", "toolName", "read", "sideEffect", "NON_IDEMPOTENT"),
+                    Map.of("id", "send", "type", "tool", "toolName", "unregistered", "sideEffect", "NONE")), "edges", List.of());
+            jdbc.update("UPDATE workspace_resource SET config=?::jsonb WHERE id=?", mapper.writeValueAsString(toolDefinition), workflow);
+            doThrow(new java.util.concurrent.TimeoutException()).when(injection).check(anyString());
+            long toolExecution = ((Number) service.enqueueManual(7L, 2L, workflow, Map.of(), "tools").get("executionId")).longValue();
+            service.processQueuedExecutions();
+            assertEquals("NONE", jdbc.queryForObject("SELECT side_effect FROM workflow_node_run WHERE execution_id=? AND node_id='read'", String.class, toolExecution));
+            assertEquals("NON_IDEMPOTENT", jdbc.queryForObject("SELECT side_effect FROM workflow_node_run WHERE execution_id=? AND node_id='send'", String.class, toolExecution));
+            assertEquals("failed", jdbc.queryForObject("SELECT status FROM workspace_execution WHERE id=?", String.class, toolExecution));
         } finally {
             jdbc.execute("DROP SCHEMA IF EXISTS " + schema + " CASCADE");
         }

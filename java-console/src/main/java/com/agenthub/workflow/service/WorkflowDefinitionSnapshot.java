@@ -36,6 +36,15 @@ public class WorkflowDefinitionSnapshot {
                 throw new IllegalArgumentException("Approval nodes in subflows must be promoted to the parent workflow");
             node.remove("agentSnapshot");
             node.remove("subflowSnapshot");
+            node.put("sideEffect", "NON_IDEMPOTENT");
+            if (Set.of("entry", "output", "branch", "approval").contains(String.valueOf(node.get("type"))))
+                node.put("sideEffect", "NONE");
+            if ("tool".equals(node.get("type"))) {
+                String toolCode = String.valueOf(node.getOrDefault("toolName", node.getOrDefault("toolCode", node.getOrDefault("detail", ""))));
+                List<String> policies = jdbc.queryForList("SELECT side_effect FROM tool_definition WHERE tool_code=? AND tenant_id IN (?,0) " +
+                        "AND status='active' ORDER BY CASE WHEN tenant_id=? THEN 0 ELSE 1 END LIMIT 1", String.class, toolCode, tenantId, tenantId);
+                if (!policies.isEmpty()) node.put("sideEffect", policies.getFirst());
+            }
             if ("agent".equals(node.get("type"))) {
                 long agentId = id(node.get("agentId"), "agentId");
                 Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM agent_definition WHERE id=? AND tenant_id=? AND status='published'",

@@ -20,6 +20,8 @@ class ToolRegistry:
         self._tools: dict[str, AgentTool] = {}
 
     def register(self, tool: AgentTool):
+        if tool.side_effect not in {"NONE", "IDEMPOTENT", "NON_IDEMPOTENT"}:
+            raise ValueError("Invalid tool side_effect declaration")
         self._tools[tool.name] = tool
         log.info(f"Tool registered: {tool.name} (risk={tool.risk_level})")
 
@@ -82,6 +84,7 @@ class ToolRegistry:
                             "riskLevel": tool.risk_level,
                             "rateLimit": tool.rate_limit,
                             "timeoutSeconds": tool.timeout,
+                            "sideEffect": tool.side_effect,
                             "jsonSchema": self._tool_to_schema(tool),
                         }
                     )

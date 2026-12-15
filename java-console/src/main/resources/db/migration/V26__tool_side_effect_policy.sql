@@ -1,0 +1,3 @@
+ALTER TABLE tool_definition ADD COLUMN side_effect VARCHAR(20) NOT NULL DEFAULT 'NON_IDEMPOTENT';
+ALTER TABLE tool_definition ADD CONSTRAINT tool_side_effect_valid CHECK (side_effect IN ('NONE','IDEMPOTENT','NON_IDEMPOTENT'));
+ALTER TABLE workflow_node_run ADD COLUMN side_effect VARCHAR(20) NOT NULL DEFAULT 'NON_IDEMPOTENT';

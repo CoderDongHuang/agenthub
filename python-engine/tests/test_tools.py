@@ -2,11 +2,68 @@
 import asyncio
 import sys
 import os
+import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from agent_runtime.tools.builtin.calculator import CalculatorTool
 from agent_runtime.tools.builtin.datetime_tool import DateTimeTool
 from agent_runtime.core.tool_executor import ToolExecutor
+from agent_runtime.tools.base import AgentTool, tool
+from agent_runtime.tools.registry import ToolRegistry
+
+
+def test_side_effect_defaults_and_decorator_validation():
+    assert AgentTool.side_effect == "NON_IDEMPOTENT"
+    assert CalculatorTool.side_effect == "NONE"
+    assert DateTimeTool.side_effect == "NONE"
+    with pytest.raises(ValueError):
+        tool(name="invalid", description="", side_effect="safe")(type("Invalid", (AgentTool,), {}))
+
+
+@pytest.mark.parametrize("policy", ["NONE", "IDEMPOTENT", "NON_IDEMPOTENT"])
+def test_tool_errors_are_content_free_and_never_automatically_retried(policy, caplog):
+    @tool(name="failing", description="test", side_effect=policy)
+    class FailingTool(AgentTool):
+        calls = 0
+
+        async def execute(self, secret):
+            self.calls += 1
+            raise RuntimeError(secret)
+
+    executor = ToolExecutor()
+    failing = FailingTool()
+    executor.register(failing)
+    with caplog.at_level("INFO"):
+        result = asyncio.run(executor.execute("failing", {"secret": "private-customer-token"}))
+    assert result == "Error: Tool execution failed"
+    assert failing.calls == 1
+    assert "private-customer-token" not in caplog.text
+
+
+def test_side_effect_is_synced_to_java(monkeypatch):
+    import httpx
+    payloads = []
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+        async def post(self, url, **kwargs):
+            payloads.append(kwargs["json"])
+            return httpx.Response(200)
+
+    monkeypatch.setenv("AGENTHUB_INTERNAL_TOKEN", "t" * 32)
+    monkeypatch.setattr(httpx, "AsyncClient", Client)
+    registry = ToolRegistry()
+    registry.register(CalculatorTool())
+    assert asyncio.run(registry.sync_to_java()) == 1
+    assert payloads[0]["sideEffect"] == "NONE"
 
 
 def test_calculator_valid():

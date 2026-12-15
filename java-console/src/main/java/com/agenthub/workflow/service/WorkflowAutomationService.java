@@ -511,12 +511,12 @@ public class WorkflowAutomationService {
     private void recordNode(Long executionId, Map<String, Object> node, Map<String, Object> execution,
                             String status, String errorType) {
         Map<String, Object> snapshot = asMap(node.get("agentSnapshot"));
-        jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,agent_id,status,error_type,attempt,upstream_input_source,agent_version_id,agent_version,model) " +
-                        "VALUES (?,?,?,?,?,?,?::jsonb,?,?,?) ON CONFLICT(execution_id,node_id,attempt) DO UPDATE " +
+        jdbc.update("INSERT INTO workflow_node_run(execution_id,node_id,agent_id,status,error_type,attempt,upstream_input_source,agent_version_id,agent_version,model,side_effect) " +
+                        "VALUES (?,?,?,?,?,?,?::jsonb,?,?,?,?) ON CONFLICT(execution_id,node_id,attempt) DO UPDATE " +
                         "SET status=EXCLUDED.status,error_type=EXCLUDED.error_type,recorded_at=NOW()",
                 executionId, text(node.get("id")), longValue(node.get("agentId")), status, errorType,
                 intValue(execution.get("attempt_count"), 1), json(node.getOrDefault("inputRefs", List.of())),
-                longValue(snapshot.get("id")), snapshot.get("version"), asMap(snapshot.get("config")).get("model"));
+                longValue(snapshot.get("id")), snapshot.get("version"), asMap(snapshot.get("config")).get("model"), node.getOrDefault("sideEffect", "NON_IDEMPOTENT"));
     }
 
     private void completeNode(Long executionId, Map<String, Object> node, Map<String, Object> execution, Object output) {

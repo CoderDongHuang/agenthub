@@ -18,6 +18,7 @@ public class WorkflowDiagnosticsService {
                 SELECT run.execution_id AS "executionId",run.node_id AS "nodeId",run.agent_id AS "agentId",
                        run.status,run.error_type AS "errorType",run.attempt,run.recorded_at AS timestamp,
                        run.trace_id AS "traceId",run.agent_version_id AS "agentVersionId",run.agent_version AS "agentVersion",run.model,
+                       run.side_effect AS "sideEffect",
                        run.upstream_input_source::text AS "upstreamInputSource"
                 FROM workflow_node_run run JOIN workspace_execution execution ON execution.id=run.execution_id
                 WHERE execution.id=? AND execution.tenant_id=? ORDER BY run.recorded_at,run.node_id,run.attempt
@@ -46,6 +47,8 @@ public class WorkflowDiagnosticsService {
         if ("failed".equals(row.get("status")) && row.get("errorType") == null) missing.add("errorType");
         if (!missing.isEmpty()) result.put("errorType", "UNKNOWN");
         result.put("missingFields", missing);
+        result.put("automaticRetryEnabled", false);
+        result.put("manualRetryRequiresSideEffectConfirmation", true);
         if ("failed".equals(row.get("status"))) {
             String type = String.valueOf(result.getOrDefault("errorType", "UNKNOWN"));
             result.put("ruleId", "workflow.error." + type.toLowerCase(Locale.ROOT));

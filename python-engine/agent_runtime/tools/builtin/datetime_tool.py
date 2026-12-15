@@ -7,6 +7,7 @@ class DateTimeTool(AgentTool):
     name = "datetime"
     description = "Get current datetime, calculate date differences. Operations: now, weekday, add_days."
     risk_level = "low"
+    side_effect = "NONE"
     category = "通用"
 
     async def execute(self, operation: str = "now", value: str = "") -> str:
