@@ -24,6 +24,22 @@ class WorkflowPostgresTest {
         try {
             Flyway.configure().dataSource(source).schemas(schema).defaultSchema(schema).load().migrate();
             ObjectMapper mapper = new ObjectMapper();
+            var traces = new com.agenthub.observability.service.TraceService(jdbc, mapper);
+            UUID measured = traces.start(7L, "measured", 1L, null, "demo", "test", "private");
+            traces.finish(measured, "success", Map.of("input_tokens", "8", "output_tokens", "5", "usage_source", "provider",
+                    "cost_usd", "0.00001300", "cost_source", "estimated_usd", "retry_count", "1", "provider_error", "RATE_LIMIT"), 15, null);
+            var measurement = traces.get(7L, measured);
+            assertEquals(8, measurement.get("input_tokens"));
+            assertEquals("0.00001300", measurement.get("total_cost").toString());
+            assertEquals("RATE_LIMIT", measurement.get("provider_error_type"));
+            assertEquals(1, measurement.get("retry_count"));
+            UUID unknown = traces.start(7L, "unknown", 1L, null, "demo", "test", "private");
+            traces.finish(unknown, "failed", Map.of("cancelled", "true", "provider_error", "private"), 5, null);
+            var missing = traces.get(7L, unknown);
+            assertNull(missing.get("total_cost"));
+            assertNull(missing.get("input_tokens"));
+            assertNull(missing.get("provider_error_type"));
+            assertEquals("cancelled", missing.get("status"));
             PythonAgentClient runtime = mock(PythonAgentClient.class);
             WorkflowFailureInjection injection = mock(WorkflowFailureInjection.class);
             WorkflowAutomationService service = new WorkflowAutomationService(jdbc, mapper, runtime, "http://localhost:1", "test", injection,

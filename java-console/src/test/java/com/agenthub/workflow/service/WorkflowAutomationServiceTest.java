@@ -56,7 +56,7 @@ class WorkflowAutomationServiceTest {
         assertEquals("2", requests.getFirst().getVariablesOrThrow("agent_version"));
         assertTrue(requests.getFirst().getVariablesOrThrow("agent_snapshot").contains("frozen"));
         assertDoesNotThrow(() -> UUID.fromString(requests.getFirst().getVariablesOrThrow("trace_id")));
-        verify(traces, times(2)).complete(any(), eq("success"), eq(0), eq(0), isNull(), anyLong(), isNull());
+        verify(traces, times(2)).finish(any(), eq("success"), eq(Map.of()), anyLong(), startsWith("artifact-"));
         assertTrue(requests.get(1).getMessage().contains("artifact-1"));
         assertFalse(requests.get(1).getMessage().contains("original"));
         assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workspace_execution SET status=?") && "completed".equals(write.get(1))));
@@ -123,7 +123,7 @@ class WorkflowAutomationServiceTest {
         }).when(runtime).executeAgent(any(), any(), any(), any());
         service.processQueuedExecutions();
         verify(traces).addSpan(any(), eq("tool"), eq("lookup"), eq("completed"), eq(Map.of()), eq(Map.of()), eq(Map.of()), anyLong());
-        verify(traces).complete(any(), eq("failed"), eq(0), eq(0), isNull(), anyLong(), isNull());
+        verify(traces).finish(any(), eq("failed"), eq(Map.of()), anyLong(), isNull());
         assertFalse(writes.toString().contains("password=private"));
         assertTrue(writes.stream().anyMatch(write -> write.getFirst().toString().startsWith("UPDATE workflow_node_run SET trace_id=")));
     }

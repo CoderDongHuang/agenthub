@@ -437,8 +437,11 @@ public class WorkflowAutomationService {
                 .putVariables("agent_version", text(snapshot.get("version")))
                 .putVariables("trace_id", traceId.toString())
                 .setUserId(text(execution.get("created_by"))).setMessage(message).setChannel("workflow").build();
+        Map<String, String> telemetry = new java.util.concurrent.ConcurrentHashMap<>();
         try {
             runtime.executeAgent(request, response -> {
+                if (response.getType() == ExecutionResponse.Type.COMPLETE || response.getType() == ExecutionResponse.Type.ERROR)
+                    telemetry.putAll(response.getMetadataMap());
                 if (response.getType() == ExecutionResponse.Type.TEXT) {
                     reply.append(response.getContent());
                     firstToken.compareAndSet(-1, traces.elapsedMillis(started));
@@ -455,10 +458,10 @@ public class WorkflowAutomationService {
             }, failure::set, () -> { });
             if (failure.get() != null) throw new IllegalStateException("Agent execution failed", failure.get());
             if (runtimeError.get() != null) throw new IllegalStateException("Agent runtime returned an error");
-            traces.complete(traceId, "success", 0, 0, null, traces.elapsedMillis(started), null);
+            traces.finish(traceId, "success", telemetry, traces.elapsedMillis(started), reply.toString());
             return reply.toString();
         } catch (RuntimeException exception) {
-            traces.complete(traceId, "failed", 0, 0, null, traces.elapsedMillis(started), null);
+            traces.finish(traceId, "failed", telemetry, traces.elapsedMillis(started), null);
             throw exception;
         } finally {
             if (firstToken.get() >= 0) jdbc.update("UPDATE execution_trace SET first_token_latency_ms=? WHERE trace_id=?", firstToken.get(), traceId);

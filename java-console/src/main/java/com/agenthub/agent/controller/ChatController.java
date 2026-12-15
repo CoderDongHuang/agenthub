@@ -83,6 +83,7 @@ public class ChatController {
                 currentUser.tenantId(), preferredModel, routingConstraints(body));
         String model = route.model();
         Instant traceStarted = Instant.now();
+        Map<String, String> telemetry = new java.util.concurrent.ConcurrentHashMap<>();
         UUID traceId = traceService.start(currentUser.tenantId(), sessionId, agentId, version.id(), model,
                 route.reason(), message);
         traceService.recordOperational(traceId, 0, 0, 0,
@@ -113,6 +114,7 @@ public class ChatController {
                     response -> {
                         try {
                             String type = response.getType().name().toLowerCase();
+                            telemetry.putAll(response.getMetadataMap());
                             String data = response.getContent();
                             if (response.getType() == ExecutionResponse.Type.TEXT) {
                                 outputText.append(data);
@@ -153,7 +155,7 @@ public class ChatController {
                         executionFailed.set(true);
                         reportRouteHealth(tenantNumber, route.endpointId(), false, traceService.elapsedMillis(traceStarted), error.getMessage());
                         recordExecutionAudit(auditRecorded, agentId, userId, tenantId, message, "failed");
-                        completeTrace(traceRecorded, traceId, "failed", message, outputText, traceStarted);
+                        completeTrace(traceRecorded, traceId, "failed", telemetry, outputText, traceStarted);
                         try {
                             emitter.send(SseEmitter.event()
                                     .name("error")
@@ -169,13 +171,12 @@ public class ChatController {
                         recordExecutionAudit(auditRecorded, agentId, userId, tenantId, message, result);
                         if (!executionFailed.get()) {
                             reportRouteHealth(tenantNumber, route.endpointId(), true, traceService.elapsedMillis(traceStarted), null);
-                            Usage usage = recordTokenUsage(agentId, sessionId, userId, tenantId, model, message, outputText);
+                            recordTokenUsage(agentId, sessionId, userId, tenantId, model, telemetry);
                             if (traceRecorded.compareAndSet(false, true)) {
-                                traceService.complete(traceId, "success", usage.inputTokens(), usage.outputTokens(),
-                                        usage.cost(), traceService.elapsedMillis(traceStarted), outputText.toString());
+                                traceService.finish(traceId, "success", telemetry, traceService.elapsedMillis(traceStarted), outputText.toString());
                             }
                         } else {
-                            completeTrace(traceRecorded, traceId, "failed", message, outputText, traceStarted);
+                            completeTrace(traceRecorded, traceId, "failed", telemetry, outputText, traceStarted);
                         }
                         try {
                             emitter.send(SseEmitter.event().name("done")
@@ -188,7 +189,7 @@ public class ChatController {
             );
             });
         } catch (RejectedExecutionException exception) {
-            completeTrace(traceRecorded, traceId, "failed", message, outputText, traceStarted);
+            completeTrace(traceRecorded, traceId, "failed", telemetry, outputText, traceStarted);
             emitter.completeWithError(new IllegalStateException("Agent execution capacity is temporarily exhausted"));
         }
 
@@ -221,6 +222,7 @@ public class ChatController {
 
         StringBuilder fullText = new StringBuilder();
         AtomicReference<String> executionError = new AtomicReference<>();
+        Map<String, String> telemetry = new java.util.concurrent.ConcurrentHashMap<>();
 
         ExecutionRequest request = ExecutionRequest.newBuilder()
                 .setSessionId(sessionId)
@@ -235,6 +237,7 @@ public class ChatController {
         pythonAgentClient.executeAgent(
                 request,
                 response -> {
+                    telemetry.putAll(response.getMetadataMap());
                     if (response.getType() == ExecutionResponse.Type.TEXT) {
                         fullText.append(response.getContent());
                     } else if (response.getType() == ExecutionResponse.Type.ERROR) {
@@ -250,14 +253,14 @@ public class ChatController {
 
         if (executionError.get() != null) {
             reportRouteHealth(tenantNumber, route.endpointId(), false, traceService.elapsedMillis(traceStarted), executionError.get());
-            traceService.complete(traceId, "failed", tokenEstimate(message), tokenEstimate(fullText), BigDecimal.ZERO,
+            traceService.finish(traceId, "failed", telemetry,
                     traceService.elapsedMillis(traceStarted), fullText.toString());
             throw new IllegalStateException("Agent execution failed");
         }
 
-        Usage usage = recordTokenUsage(agentId, sessionId, userId, tenantId, route.model(), message, fullText);
+        recordTokenUsage(agentId, sessionId, userId, tenantId, route.model(), telemetry);
         reportRouteHealth(tenantNumber, route.endpointId(), true, traceService.elapsedMillis(traceStarted), null);
-        traceService.complete(traceId, "success", usage.inputTokens(), usage.outputTokens(), usage.cost(),
+        traceService.finish(traceId, "success", telemetry,
                 traceService.elapsedMillis(traceStarted), fullText.toString());
 
         return ApiResponse.ok(Map.of(
@@ -283,22 +286,20 @@ public class ChatController {
         }
     }
 
-    private Usage recordTokenUsage(Long agentId, String sessionId, String userId, String tenantId,
-                                  String model, String message, CharSequence outputText) {
-        int inputTokens = tokenEstimate(message);
-        int outputTokens = tokenEstimate(outputText);
-        BigDecimal cost = BigDecimal.valueOf((inputTokens + outputTokens) * 0.000002);
+    private void recordTokenUsage(Long agentId, String sessionId, String userId, String tenantId,
+                                  String model, Map<String, String> telemetry) {
+        var measured = TraceService.Measurement.parse(telemetry);
+        if (!"provider".equals(measured.source())) return;
         try {
             jdbcTemplate.update(
                     "INSERT INTO token_usage (tenant_id, agent_id, session_id, user_id, model, input_tokens, output_tokens, cost) " +
                             "VALUES (?,?,?,?,?,?,?,?)",
                     Long.valueOf(tenantId), agentId, sessionId, Long.valueOf(userId),
-                    model, inputTokens, outputTokens, cost
+                    model, measured.inputs(), measured.outputs(), measured.cost()
             );
         } catch (Exception exception) {
             log.warn("Token usage persistence failed: agentId={}, sessionId={}", agentId, sessionId, exception);
         }
-        return new Usage(inputTokens, outputTokens, cost);
     }
 
     private Map<String, String> runtimeOverrides(AgentVersionService.ResolvedVersion version,
@@ -328,17 +329,14 @@ public class ChatController {
         if (value != null && !String.valueOf(value).isBlank()) values.put(key, String.valueOf(value));
     }
 
-    private void completeTrace(AtomicBoolean recorded, UUID traceId, String status, String message,
+    private void completeTrace(AtomicBoolean recorded, UUID traceId, String status, Map<String, String> telemetry,
                                CharSequence output, Instant started) {
         if (recorded.compareAndSet(false, true)) {
-            traceService.complete(traceId, status, tokenEstimate(message), tokenEstimate(output), BigDecimal.ZERO,
+            traceService.finish(traceId, status, telemetry,
                     traceService.elapsedMillis(started), output.toString());
         }
     }
 
-    private int tokenEstimate(CharSequence value) {
-        return value == null ? 0 : value.length() / 3 + 1;
-    }
 
     private void reportRouteHealth(Long tenantId, Long endpointId, boolean success, long latencyMs, String error) {
         if (endpointId == null) return;
@@ -349,5 +347,4 @@ public class ChatController {
         }
     }
 
-    private record Usage(int inputTokens, int outputTokens, BigDecimal cost) {}
 }

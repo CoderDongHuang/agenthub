@@ -195,13 +195,14 @@ class LLMClient:
                 if api_key:
                     kwargs["openai_api_key"] = api_key
                 kwargs["openai_api_base"] = anthropic_base
-                return ChatOpenAI(**kwargs)
+                return ChatOpenAI(max_retries=0, **kwargs)
             else:
                 # 原生模式：走 ChatAnthropic 直连
                 try:
                     from langchain_anthropic import ChatAnthropic
                     log.info(f"Load model: {model_name} via ChatAnthropic (direct)")
                     return ChatAnthropic(
+                        max_retries=0,
                         model=model_name,
                         temperature=temperature,
                         max_tokens=max_tokens,
@@ -229,4 +230,4 @@ class LLMClient:
             kwargs["openai_api_base"] = base_url
 
         log.info(f"Load model: {model_name} (provider={provider})")
-        return ChatOpenAI(**kwargs)
+        return ChatOpenAI(max_retries=0, **kwargs)

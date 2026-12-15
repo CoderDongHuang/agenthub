@@ -53,12 +53,49 @@ public class TraceService {
                 cost == null ? BigDecimal.ZERO : cost, Math.max(0, latencyMs), traceId);
     }
 
+    public record Measurement(Integer inputs, Integer outputs, BigDecimal cost, String source,
+                              String error, int retries, boolean cancelled) {
+        public static Measurement parse(Map<String, String> data) {
+            String source = data.getOrDefault("usage_source", "unknown");
+            Integer inputs = count(data.get("input_tokens")), outputs = count(data.get("output_tokens"));
+            if (!Set.of("provider", "partial").contains(source) || inputs == null || outputs == null) {
+                inputs = outputs = null;
+                source = "unknown";
+            }
+            String price = data.getOrDefault("cost_usd", "");
+            BigDecimal cost = source.equals("provider") && "estimated_usd".equals(data.get("cost_source"))
+                    && price.matches("[0-9]{1,6}([.][0-9]{1,8})?") ? new BigDecimal(price) : null;
+            String error = data.getOrDefault("provider_error", "");
+            if (!Set.of("RATE_LIMIT", "TIMEOUT", "AUTH", "PROVIDER").contains(error)) error = null;
+            return new Measurement(inputs, outputs, cost, source, error,
+                    Objects.requireNonNullElse(count(data.get("retry_count")), 0), Boolean.parseBoolean(data.get("cancelled")));
+        }
+
+        private static Integer count(String value) {
+            try { return value != null && value.matches("[0-9]{1,10}") ? Integer.valueOf(value) : null; }
+            catch (NumberFormatException ignored) { return null; }
+        }
+    }
+
+    public void finish(UUID id, String status, Map<String, String> metadata, long latency, String output) {
+        Measurement m = Measurement.parse(metadata);
+        if (m.cancelled()) status = "cancelled";
+        addSpan(id, "model", "Model response", status, Map.of(), Map.of("content", truncate(output)),
+                m.inputs() == null ? Map.of() : Map.of("inputTokens", m.inputs(), "outputTokens", m.outputs()), latency);
+        jdbc.update("""
+                UPDATE execution_trace SET status=?,input_tokens=?,output_tokens=?,total_cost=?,usage_source=?,
+                cost_source=?,provider_error=?,provider_error_type=?,retry_count=?,cancellation_count=?,
+                latency_ms=?,completed_at=NOW() WHERE trace_id=?
+                """, status, m.inputs(), m.outputs(), m.cost(), m.source(), m.cost() == null ? "unknown" : "estimated_usd",
+                m.error() != null, m.error(), m.retries(), m.cancelled() ? 1 : 0, Math.max(0, latency), id);
+    }
+
     public List<Map<String, Object>> list(Long tenantId, int limit) {
         int safeLimit = Math.max(1, Math.min(limit, 100));
         return jdbc.queryForList(
                 "SELECT trace_id,session_id,agent_id,agent_version_id,model,route_reason,status,input_tokens," +
                         "output_tokens,total_cost,latency_ms,first_token_latency_ms,retry_count,cancellation_count," +
-                        "queue_depth,provider_error,started_at,completed_at FROM execution_trace " +
+                        "queue_depth,provider_error,provider_error_type,usage_source,cost_source,started_at,completed_at FROM execution_trace " +
                         "WHERE tenant_id=? ORDER BY started_at DESC LIMIT ?", tenantId, safeLimit);
     }
 
@@ -66,7 +103,7 @@ public class TraceService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT trace_id,session_id,agent_id,agent_version_id,model,route_reason,status,input_tokens," +
                         "output_tokens,total_cost,latency_ms,first_token_latency_ms,retry_count,cancellation_count," +
-                        "queue_depth,provider_error,started_at,completed_at FROM execution_trace " +
+                        "queue_depth,provider_error,provider_error_type,usage_source,cost_source,started_at,completed_at FROM execution_trace " +
                         "WHERE tenant_id=? AND trace_id=?", tenantId, traceId);
         if (rows.isEmpty()) throw new NoSuchElementException("Trace not found");
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));

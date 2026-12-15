@@ -12,6 +12,7 @@ from langchain_core.messages import HumanMessage, AIMessage, ToolMessage, System
 
 from agent_runtime.core.llm_client import LLMClient, has_any_api_key
 from agent_runtime.core.tool_executor import ToolExecutor
+from agent_runtime.core.provider_usage import ProviderUsage
 from agent_runtime.core.session_manager import SessionManager
 from agent_runtime.core.performance import KeyedConcurrencyLimiter, runtime_metrics
 from agent_runtime.grpc_client import agent_hub_pb2
@@ -79,7 +80,9 @@ class AgentEngine:
         cancel_event = asyncio.Event()
         self._cancellations[session_id] = cancel_event
 
-        log.info(f"Agent 执行开始: session={session_id}, msg={user_message[:50]}...")
+        log.info("Agent execution started: session=%s", session_id)
+        usage = ProviderUsage()
+        model_name = ''
 
         try:
             # 1. 获取会话上下文
@@ -128,6 +131,7 @@ class AgentEngine:
             if not has_any_api_key():
                 raise RuntimeError("No model provider credentials configured")
 
+            model_name = agent_config['model']
             llm = self.llm_client.get_model(
                 model_name=agent_config["model"],
                 temperature=agent_config.get("temperature", 0.7),
@@ -172,7 +176,7 @@ class AgentEngine:
                     raise asyncio.CancelledError()
                 limiter_key = f"{request.tenant_id}:{agent_config['model']}"
                 async with self._model_concurrency.slot(limiter_key):
-                    response = await llm_with_tools.ainvoke(messages)
+                    response = await usage.invoke(llm_with_tools, messages, cancel_event)
 
                 # 5.2 如果有工具调用，执行并继续循环
                 if hasattr(response, "tool_calls") and response.tool_calls:
@@ -198,7 +202,7 @@ class AgentEngine:
                         if not isinstance(tool_args, dict):
                             tool_args = {}
 
-                        log.info(f"Tool call: {tool_name}({tool_args})")
+                        log.info("Tool call: %s", tool_name)
 
                         # 审批卡点：检查工具风险等级
                         tool = self.tool_executor.get_tool(tool_name)
@@ -274,14 +278,19 @@ class AgentEngine:
             await self._persist_messages(session_id, session, new_messages, request.tenant_id)
 
             # 7. 完成
-            yield self._make_response(agent_hub_pb2.ExecutionResponse.COMPLETE, content="")
+            yield self._make_response(agent_hub_pb2.ExecutionResponse.COMPLETE, metadata=usage.metadata(model_name))
 
         except asyncio.CancelledError:
             log.info("Agent execution cancelled: session=%s", session_id)
+            if cancel_event.is_set():
+                yield self._make_response(agent_hub_pb2.ExecutionResponse.ERROR, content='Cancelled',
+                                          metadata=usage.metadata(model_name, True))
+                return
             raise
         except Exception as e:
-            log.error(f"Agent 执行异常: {e}", exc_info=True)
-            yield self._make_response(agent_hub_pb2.ExecutionResponse.ERROR, content=str(e))
+            log.error('Agent execution failed: %s', type(e).__name__)
+            yield self._make_response(agent_hub_pb2.ExecutionResponse.ERROR, content='Agent execution failed',
+                                      metadata=usage.metadata(model_name))
         finally:
             if self._cancellations.get(session_id) is cancel_event:
                 self._cancellations.pop(session_id, None)
@@ -417,7 +426,7 @@ class AgentEngine:
                     runtime_metrics.increment_retry("approval_poll")
         return False
 
-    def _make_response(self, resp_type, content="", tool_name="", tool_id="", token_count=0.0) -> agent_hub_pb2.ExecutionResponse:
+    def _make_response(self, resp_type, content="", tool_name="", tool_id="", token_count=0.0, metadata=None) -> agent_hub_pb2.ExecutionResponse:
         """构造 gRPC 响应消息"""
         return agent_hub_pb2.ExecutionResponse(
             type=resp_type,
@@ -425,6 +434,7 @@ class AgentEngine:
             tool_name=tool_name,
             tool_id=tool_id,
             token_count=token_count,
+            metadata=metadata or {},
         )
 
     def _dict_to_message(self, msg: Dict) -> BaseMessage:
