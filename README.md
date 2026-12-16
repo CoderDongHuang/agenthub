@@ -28,6 +28,10 @@ $b = python fencelet.py --repo $repo run --task "让搜索页面按新分页接�
 python fencelet.py --repo $repo status
 ```
 
+若能预先分配互不重叠的文件，可为任务声明精确文件路径。重复占用会原子拒绝，声明保留到任务清理。省略声明表示未分配范围。声明不能阻止 Codex 运行时写入其他文件，事后发现越界会阻止候选接受。
+
+Use `--claim backend/api.py` to reserve an exact file before dispatch. Claims are atomic and remain until cleanup. They do not enforce filesystem writes. Out-of-scope changes are detected after the task and cannot be accepted.
+
 `run` 返回任务 ID 后在后台运行，默认从 `HEAD` 开始。未提交的源目录修改不进入基准。可指定 `--base`、`--timeout`（秒）或 `--codex`（可执行文件路径）。查看 `pending_approvals` 并处理请求。等任务停止后再审查。
 
 Each task runs in the background from the selected commit, excluding uncommitted source changes. Check pending approvals in `status`. Once both tasks have stopped, review their diffs and run your project's checks.
@@ -50,12 +54,25 @@ Two tasks can change different files and still break an API call. A clean Git me
 | `merge_only` | 0 | 只完成合并预演，未运行测试 / Merge rehearsed, no tests run |
 | `conflict` | 1 | Git 合并冲突，验证未运行 / Git conflict, validation skipped |
 | `passed` | 0 | 指定命令成功 / The requested command passed |
+| `out_of_scope` | 1 | 改动超出已声明文件，未运行验证 / A changed file is outside its claim |
 | `failed` | 1 | 指定命令失败，查看 `validation.output` / Check failed, inspect its output |
 | `timed_out` | 1 | 验证超时 / Validation timed out |
 
 `clean` 只说明 Git 能否按输入顺序合并。对照多次报告时，核对 `target`、`merge_order`、`candidate_tree`，再检查任务状态和运行环境。目标目录有未提交改动时会标记 `source_has_uncommitted_changes`。参数、环境或执行错误可能只在标准错误中返回，调用方应检查退出码。
 
 Compare `candidate_tree` across runs to confirm the same Git content was tested. Also check the target, task order, individual task states and environment. A passing check covers only the supplied command. Fencelet never merges the candidate into your current branch.
+
+`check` 将报告保存在本地并返回 `review_id`。只有任务均已完成、基准与快照未变化、没有超范围改动且指定验证通过，才可记录接受决定。接受代表人工认可这份候选，不会自动合并。
+
+Each check stores a local report and returns a `review_id`. A decision requires completed tasks, an unchanged target and task snapshots, no out-of-scope changes, and a passing validation command. Acceptance records human approval. It does not merge the candidate.
+
+```powershell
+$reviewId = Read-Host "Review ID returned by check"
+python fencelet.py --repo $repo review show $reviewId
+python fencelet.py --repo $repo decide $reviewId --decision accept --reason "合同测试和差异已复核"
+python fencelet.py --repo $repo review export $reviewId --output review.json
+python fencelet.py --repo $repo review verify --input review.json
+```
 
 可用 `--test-cwd backend` 指定候选内的工作目录，用 `--test-timeout 600` 设置秒数。把所有选项放在 `--test` 前，每次运行一个命令。只运行你信任的验证命令，命令继承本机环境，可能产生外部副作用。
 
@@ -107,3 +124,21 @@ python experiments/verify_state.py
 离线回归使用临时 Git 仓库和协议夹具，无需模型。真实端到端测试 `python experiments/verify_cli.py` 会启动两个 Codex 任务并模拟中断恢复。其他接口探针及其限制见[能力实测](experiments/能力实测.md)与[原型验证](experiments/原型验证.md)。本地输出在 Git 忽略的 `experiments/results/`。
 
 The offline suite needs no model. The live CLI experiment uses your configured Codex account and deliberately interrupts a test worker to verify recovery.
+
+## 审计账本 / Audit ledger
+
+```powershell
+python fencelet.py --repo $repo audit verify
+python fencelet.py --repo $repo audit export --output audit.jsonl
+python fencelet.py --repo $repo audit verify --input audit.jsonl
+python fencelet.py --repo $repo audit verify --input audit.jsonl --anchor <separately-saved-head-hash>
+python fencelet.py --repo $repo review verify --input review.json --audit audit.jsonl
+```
+
+账本记录任务状态、范围占用和人工决定，不写入任务原文或审批命令正文。SQLite 触发器阻止常规更新和删除，哈希链可发现事件修改与中间缺项。导出首行包含链头。检测尾部截断时，需把链头另存到独立可信位置并通过 `--anchor` 校验。若同一操作者能重写整个账本和链头，就能重新构造哈希链。
+
+The ledger hashes events in append order. Save the export head separately to detect truncation or a fully rewritten export. A user able to rewrite both the ledger and its anchor can rebuild the chain.
+
+审查报告单独导出，默认遮盖常见密钥字段、Bearer 值和本机用户路径。摘要能发现导出后的内容变化，但遮盖规则无法识别所有秘密。分享前仍要人工检查文件名和验证输出。原始任务及 Codex 事件日志继续留在本机。
+
+Review exports redact common credential fields, bearer values and local user paths. The digest detects edits while unchanged, but redaction cannot identify every secret. Inspect filenames and validation output before sharing. Raw task and Codex event logs remain local.

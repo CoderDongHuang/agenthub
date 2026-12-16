@@ -6,10 +6,12 @@ import collections
 import contextlib
 import ctypes
 from ctypes import wintypes
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import sys
@@ -22,6 +24,22 @@ from codex_client import Client, find_codex, terminate_tree
 ACTIVE = ("starting", "running", "waiting_approval")
 TASK_NAMESPACE = "fencelet"
 LEGACY_NAMESPACE = "agenthub"
+GENESIS_HASH = "0" * 64
+
+
+def canonical_json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def append_audit(connection, event_type, data):
+    previous = connection.execute("SELECT seq, hash FROM audit_events ORDER BY seq DESC LIMIT 1").fetchone()
+    seq = previous["seq"] + 1 if previous else 1
+    event = {"seq": seq, "timestamp": time.time(), "type": event_type,
+             "data": data, "previous_hash": previous["hash"] if previous else GENESIS_HASH}
+    digest = hashlib.sha256(canonical_json(event).encode("utf-8")).hexdigest()
+    connection.execute("INSERT INTO audit_events(seq,timestamp,type,data,previous_hash,hash) VALUES(?,?,?,?,?,?)",
+                       (seq, event["timestamp"], event_type, canonical_json(data), event["previous_hash"], digest))
+    return {**event, "hash": digest}
 
 
 def git(repository, *arguments, env=None, input_text=None, allowed=(0,)):
@@ -85,6 +103,45 @@ class Store:
                 if "shared_node_modules" not in columns:
                     connection.execute("ALTER TABLE tasks ADD COLUMN shared_node_modules TEXT")
                 connection.execute("CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+                self._ensure_record_tables(connection)
+
+    @staticmethod
+    def _ensure_record_tables(connection):
+        connection.executescript("""
+            CREATE TABLE IF NOT EXISTS path_claims (
+                task_id TEXT NOT NULL, path TEXT NOT NULL, created REAL NOT NULL,
+                PRIMARY KEY(task_id,path)
+            );
+            CREATE INDEX IF NOT EXISTS path_claims_path ON path_claims(path);
+            CREATE TABLE IF NOT EXISTS audit_events (
+                seq INTEGER PRIMARY KEY, timestamp REAL NOT NULL, type TEXT NOT NULL,
+                data TEXT NOT NULL, previous_hash TEXT NOT NULL, hash TEXT NOT NULL UNIQUE
+            );
+            CREATE TRIGGER IF NOT EXISTS audit_events_no_update
+            BEFORE UPDATE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+            CREATE TRIGGER IF NOT EXISTS audit_events_no_delete
+            BEFORE DELETE ON audit_events BEGIN SELECT RAISE(ABORT, 'audit events are append-only'); END;
+            CREATE TABLE IF NOT EXISTS reviews (
+                id TEXT PRIMARY KEY, created REAL NOT NULL, report TEXT NOT NULL,
+                report_hash TEXT, audit_seal_hash TEXT,
+                decision TEXT, decided REAL, reason TEXT
+            );
+        """)
+        review_columns = {row[1] for row in connection.execute("PRAGMA table_info(reviews)")}
+        if "report_hash" not in review_columns:
+            connection.execute("ALTER TABLE reviews ADD COLUMN report_hash TEXT")
+        if "audit_seal_hash" not in review_columns:
+            connection.execute("ALTER TABLE reviews ADD COLUMN audit_seal_hash TEXT")
+        for row in connection.execute("SELECT id,report FROM reviews WHERE report_hash IS NULL").fetchall():
+            connection.execute("UPDATE reviews SET report_hash=? WHERE id=?",
+                               (hashlib.sha256(row["report"].encode("utf-8")).hexdigest(), row["id"]))
+        connection.executescript("""
+            CREATE TRIGGER IF NOT EXISTS reviews_report_no_update
+            BEFORE UPDATE OF id,created,report,report_hash,audit_seal_hash ON reviews
+            BEGIN SELECT RAISE(ABORT, 'sealed review reports are immutable'); END;
+            CREATE TRIGGER IF NOT EXISTS reviews_no_delete
+            BEFORE DELETE ON reviews BEGIN SELECT RAISE(ABORT, 'review reports are retained'); END;
+        """)
 
     @contextlib.contextmanager
     def connect(self):
@@ -121,6 +178,7 @@ class Store:
                 );
                 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
             """)
+            self._ensure_record_tables(connection)
             columns = {row[1] for row in connection.execute("PRAGMA table_info(tasks)")}
             if "shared_node_modules" not in columns:
                 connection.execute("ALTER TABLE tasks ADD COLUMN shared_node_modules TEXT")
@@ -136,7 +194,13 @@ class Store:
     def update(self, task_id, **fields):
         assignments = ", ".join(f"{name} = ?" for name in fields)
         with self.connect() as connection:
-            connection.execute(f"UPDATE tasks SET {assignments} WHERE id = ?", (*fields.values(), task_id))
+            changed = connection.execute(f"UPDATE tasks SET {assignments} WHERE id = ?",
+                                          (*fields.values(), task_id)).rowcount
+            if changed and "audit_events" in {r["name"] for r in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                public = {name: fields[name] for name in ("status", "exit_code", "stop_requested", "branch", "base")
+                          if name in fields}
+                if public:
+                    append_audit(connection, "task.updated", {"task_id": task_id, **public})
 
     def get(self, task_id):
         with self.connect() as connection:
@@ -203,15 +267,24 @@ class Store:
                     connection.execute("UPDATE tasks SET status=?,error=? WHERE id=?",
                                        ("ready" if available else "failed",
                                         "Task creation was interrupted; inspect its worktree before running", row["id"]))
+                    append_audit(connection, "task.reconciled_creation",
+                                 {"task_id": row["id"], "status": "ready" if available else "failed"})
                     continue
                 connection.execute("UPDATE tasks SET status='lost', finished=?, error=? WHERE id=?",
                                    (time.time(), "Worker exited unexpectedly; worktree and logs retained", row["id"]))
+                declined = [approval["id"] for approval in connection.execute(
+                    "SELECT id FROM approvals WHERE task_id=? AND delivered=0", (row["id"],))]
                 connection.execute("UPDATE approvals SET decision='decline', delivered=1 WHERE task_id=? AND delivered=0", (row["id"],))
+                append_audit(connection, "task.reconciled_lost",
+                             {"task_id": row["id"], "auto_declined_approvals": declined})
 
     def tasks(self):
         self.reconcile()
         with self.connect() as connection:
-            return [dict(row) for row in connection.execute("SELECT * FROM tasks ORDER BY created")]
+            rows = [dict(row) for row in connection.execute("SELECT * FROM tasks ORDER BY created")]
+        for row in rows:
+            row["claimed_paths"] = self.claims(row["id"])
+        return rows
 
     def approvals(self, task_id=None):
         with self.connect() as connection:
@@ -222,13 +295,54 @@ class Store:
                 arguments = (task_id,)
             return [dict(row) for row in connection.execute(query, arguments)]
 
+    def claims(self, task_id):
+        with self.connect() as connection:
+            return [row["path"] for row in connection.execute(
+                "SELECT path FROM path_claims WHERE task_id=? ORDER BY path", (task_id,))]
+
+    def audit_entries(self):
+        with self.connect() as connection:
+            return [{"seq": row["seq"], "timestamp": row["timestamp"], "type": row["type"],
+                     "data": json.loads(row["data"]), "previous_hash": row["previous_hash"],
+                     "hash": row["hash"]} for row in connection.execute(
+                         "SELECT * FROM audit_events ORDER BY seq")]
+
+    def save_review(self, report):
+        review_id = uuid.uuid4().hex[:12]
+        report["review_id"] = review_id
+        with self.connect() as connection:
+            event = append_audit(connection, "review.created", {
+                "review_id": review_id, "target": report["target"],
+                "candidate_tree": report["candidate_tree"], "outcome": report["outcome"],
+                "out_of_scope": report["out_of_scope"],
+                "tasks": [{"id": task["task"], "snapshot": task["snapshot"]} for task in report["tasks"]]})
+            report["audit_head"] = event["hash"]
+            serialized = canonical_json(report)
+            report_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+            export_hash = hashlib.sha256(canonical_json(redact_review(report)).encode("utf-8")).hexdigest()
+            sealed = append_audit(connection, "review.report_sealed", {
+                "review_id": review_id, "report_hash": report_hash,
+                "export_hash": export_hash, "created_event_hash": event["hash"]})
+            connection.execute("""INSERT INTO reviews
+                (id,created,report,report_hash,audit_seal_hash) VALUES(?,?,?,?,?)""",
+                (review_id, time.time(), serialized, report_hash, sealed["hash"]))
+        return report
+
 
 def create_task(store, args):
     task_id = uuid.uuid4().hex[:12]
     branch = f"codex/{TASK_NAMESPACE}-{task_id}"
     base = git(store.root, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").stdout.strip()
     worktree = Path.home() / ".codex" / "worktrees" / f"{TASK_NAMESPACE}-{task_id}" / store.root.name
+    claims = normalize_claims(store, getattr(args, "claim", None) or [])
     with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        for path in claims:
+            holders = connection.execute("""SELECT c.task_id,c.path FROM path_claims c
+                JOIN tasks t ON t.id=c.task_id WHERE t.status!='cleaned'""").fetchall()
+            holders = [holder for holder in holders if claim_key(holder["path"]) == claim_key(path)]
+            if holders:
+                raise RuntimeError(f"Path {path} is already claimed by task {holders[0]['task_id']}; clean it up before retrying")
         setting = connection.execute("SELECT value FROM settings WHERE name='shared_node_modules'").fetchone()
         connection.execute("""INSERT INTO tasks
             (id,prompt,branch,base,worktree,status,created,timeout,codex,worker_pid,worker_token,shared_node_modules)
@@ -236,6 +350,11 @@ def create_task(store, args):
                            (task_id, args.task, branch, base, str(worktree), time.time(), args.timeout,
                             find_codex(args.codex), os.getpid(), process_token(os.getpid()),
                             setting[0] if setting else None))
+        connection.executemany("INSERT INTO path_claims(task_id,path,created) VALUES(?,?,?)",
+                               [(task_id, path, time.time()) for path in claims])
+        append_audit(connection, "task.created", {
+            "task_id": task_id, "branch": branch, "base": base,
+            "claimed_paths": claims, "task_hash": hashlib.sha256(args.task.encode("utf-8")).hexdigest()})
     try:
         worktree.parent.mkdir(parents=True, exist_ok=True)
         git(store.root, "worktree", "add", "-b", branch, str(worktree), base)
@@ -244,6 +363,24 @@ def create_task(store, args):
         store.update(task_id, status="failed", error=str(error), finished=time.time())
         raise
     return task_id
+
+
+def normalize_claims(store, claims):
+    normalized = set()
+    for value in claims:
+        path = value.replace("\\", "/").strip()
+        parts = path.split("/")
+        if (not path or path.startswith("/") or (len(path) > 1 and path[1] == ":")
+                or any(part in ("", ".", "..") for part in parts)
+                or any(any(char in part for char in "*?[]") for part in parts)
+                or "\0" in path):
+            raise RuntimeError(f"Claim must be a literal repository-relative file path: {value}")
+        normalized.add("/".join(parts))
+    return sorted(normalized)
+
+
+def claim_key(path):
+    return path.casefold() if os.name == "nt" else path
 
 
 def shared_dependency_path(store, value):
@@ -331,6 +468,7 @@ def launch(store, task_id):
                                       creationflags=flags, start_new_session=os.name != "nt")
         connection.execute("UPDATE tasks SET worker_pid=?,worker_token=? WHERE id=?",
                            (worker.pid, process_token(worker.pid), task_id))
+        append_audit(connection, "task.started", {"task_id": task_id, "worker_pid": worker.pid})
     result = public_task(store.get(task_id))
     result["dependency"] = dependency
     return result
@@ -376,6 +514,7 @@ def run_worker(store, task_id):
                                      (os.getpid(), process_token(os.getpid()), task_id, os.getpid())).rowcount
         if changed != 1:
             raise RuntimeError("Worker no longer owns the task launch")
+        append_audit(connection, "task.worker_started", {"task_id": task_id, "worker_pid": os.getpid()})
     row = store.get(task_id)
     output = store.directory / "tasks" / task_id
     client = None
@@ -401,6 +540,8 @@ def run_worker(store, task_id):
             connection.execute("INSERT INTO approvals (id,task_id,request_id,method,params,created) VALUES (?,?,?,?,?,?)",
                                (approval_id, task_id, json.dumps(message["id"]), message["method"],
                                 json.dumps(message.get("params", {})), time.time()))
+            append_audit(connection, "approval.requested",
+                         {"task_id": task_id, "approval_id": approval_id, "method": message["method"]})
         pending[approval_id] = message["id"]
         store.update(task_id, status="waiting_approval")
 
@@ -485,7 +626,12 @@ def run_worker(store, task_id):
                 result_status, exit_code = "failed", 1
         store.update(task_id, status=result_status, exit_code=exit_code, error=error_text, finished=time.time())
         with store.connect() as connection:
+            declined = [approval["id"] for approval in connection.execute(
+                "SELECT id FROM approvals WHERE task_id=? AND delivered=0", (task_id,))]
             connection.execute("UPDATE approvals SET decision=COALESCE(decision,'decline'),delivered=1 WHERE task_id=? AND delivered=0", (task_id,))
+            if declined:
+                append_audit(connection, "approval.auto_declined",
+                             {"task_id": task_id, "approval_ids": declined})
     return exit_code
 
 
@@ -522,7 +668,7 @@ def show_task(store, task_id, include_diff=False):
         result = public_task(row)
         result.update({"files": files, "snapshot": commit,
                        "stat": git(store.root, "diff", "--stat", row["base"], commit).stdout,
-                       "approvals": store.approvals(task_id)})
+                       "approvals": store.approvals(task_id), "claimed_paths": store.claims(task_id)})
         if include_diff:
             result["diff"] = git(store.root, "diff", "--no-ext-diff", row["base"], commit).stdout
     return result
@@ -541,10 +687,16 @@ def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeo
     target_commit = git(store.root, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}").stdout.strip()
     entries = []
     owners = collections.defaultdict(list)
+    out_of_scope = {}
     for row in rows:
         task_id = row["id"]
         commit, files = snapshot(store, row)
-        entries.append({"task": task_id, "status": row["status"], "snapshot": commit, "files": files})
+        claims = store.claims(task_id)
+        unexpected = [name for name in files if claims and name not in claims]
+        if unexpected:
+            out_of_scope[task_id] = unexpected
+        entries.append({"task": task_id, "status": row["status"], "snapshot": commit,
+                        "files": files, "claimed_paths": claims})
         for name in files:
             owners[name].append(task_id)
     checks = []
@@ -560,13 +712,15 @@ def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeo
         candidate = git(store.root, "commit-tree", tree, "-p", candidate, "-p", entry["snapshot"],
                         env=environment, input_text="Fencelet merge rehearsal\n").stdout.strip()
     clean = len(checks) == len(entries) and all(check["clean"] for check in checks)
-    result = {"target": target_commit, "source_has_uncommitted_changes": bool(git(store.root, "status", "--porcelain").stdout),
+    result = {"target": target_commit, "target_ref": target,
+              "source_has_uncommitted_changes": bool(git(store.root, "status", "--porcelain").stdout),
               "tasks": entries, "modified_file_overlap": {name: ids for name, ids in owners.items() if len(ids) > 1},
-              "merge_order": task_ids, "checks": checks, "clean": clean, "validation": None}
+              "merge_order": task_ids, "checks": checks, "clean": clean, "validation": None,
+              "out_of_scope": out_of_scope}
     # The tree identifies the checked content independently of snapshot timestamps.
     result["candidate_tree"] = tree if clean else None
-    result["outcome"] = "merge_only" if clean else "conflict"
-    if clean and test_command:
+    result["outcome"] = ("conflict" if not clean else "out_of_scope" if out_of_scope else "merge_only")
+    if clean and test_command and not out_of_scope:
         if len({row["shared_node_modules"] for row in rows}) > 1:
             raise RuntimeError("Tasks use different shared dependency settings. Cannot select a shared environment.")
         candidate_row = dict(rows[0], worktree=None)
@@ -575,7 +729,243 @@ def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeo
         validation = result["validation"]
         result["outcome"] = ("timed_out" if validation["timed_out"] else
                              "passed" if validation["passed"] else "failed")
-    return result
+    return store.save_review(result)
+
+
+def current_worktree_tree(store, worktree):
+    environment = os.environ.copy()
+    with tempfile.TemporaryDirectory(prefix="acceptance-", dir=store.directory) as temporary:
+        environment["GIT_INDEX_FILE"] = str(Path(temporary) / "index")
+        git(worktree, "read-tree", "HEAD", env=environment)
+        git(worktree, "add", "-A", env=environment)
+        return git(worktree, "write-tree", env=environment).stdout.strip()
+
+
+def decide_review(store, review_id, decision, reason):
+    if decision not in ("accept", "decline"):
+        raise RuntimeError("Decision must be accept or decline")
+    if not reason.strip():
+        raise RuntimeError("A non-empty decision reason is required")
+    with store.connect() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+        if not row:
+            raise RuntimeError(f"Unknown review {review_id}")
+        if row["decision"]:
+            raise RuntimeError(f"Review already decided as {row['decision']}")
+        report = json.loads(row["report"])
+        if decision == "accept":
+            seal = verify_review_seal(connection, row)
+            if not seal["valid"]:
+                raise RuntimeError(f"Review report is not verifiably sealed: {seal['error']}")
+            if report["outcome"] != "passed" or not report["validation"] or not report["validation"]["passed"]:
+                raise RuntimeError("Only a passing, tested candidate can be accepted")
+            if (report["source_has_uncommitted_changes"] or report["out_of_scope"]
+                    or git(store.root, "status", "--porcelain").stdout):
+                raise RuntimeError("Cannot accept a candidate with a dirty source or out-of-scope changes")
+            current_target = git(store.root, "rev-parse", "--verify", "--end-of-options",
+                                 f"{report['target_ref']}^{{commit}}").stdout.strip()
+            if current_target != report["target"]:
+                raise RuntimeError("The target moved after this review. Run check again.")
+            for task in report["tasks"]:
+                live = connection.execute("SELECT status,worktree FROM tasks WHERE id=?",
+                                          (task["task"],)).fetchone()
+                if not live or live["status"] != "completed":
+                    raise RuntimeError(f"Task {task['task']} is not completed")
+                worktree = Path(live["worktree"])
+                expected_tree = git(store.root, "rev-parse", f"{task['snapshot']}^{{tree}}").stdout.strip()
+                if not worktree.is_dir() or current_worktree_tree(store, worktree) != expected_tree:
+                    raise RuntimeError(f"Task {task['task']} changed after this review. Run check again.")
+        connection.execute("UPDATE reviews SET decision=?,decided=?,reason=? WHERE id=?",
+                           (decision, time.time(), reason.strip(), review_id))
+        append_audit(connection, "review.decided", {
+            "review_id": review_id, "decision": decision,
+            "candidate_tree": report["candidate_tree"],
+            "reason_hash": hashlib.sha256(reason.strip().encode("utf-8")).hexdigest()})
+    return {"review_id": review_id, "decision": decision, "candidate_tree": report["candidate_tree"]}
+
+
+def verify_review_seal(connection, row):
+    """Verify stored report bytes against the report's creation and seal audit events."""
+    serialized = row["report"]
+    report_hash = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+    if not row["report_hash"] or report_hash != row["report_hash"]:
+        return {"valid": False, "error": "Stored report hash does not match"}
+    if not row["audit_seal_hash"]:
+        return {"valid": False, "error": "Review has no audit seal"}
+    audit = verify_audit_entries([
+        {"seq": event["seq"], "timestamp": event["timestamp"], "type": event["type"],
+         "data": json.loads(event["data"]), "previous_hash": event["previous_hash"],
+         "hash": event["hash"]}
+        for event in connection.execute("SELECT * FROM audit_events ORDER BY seq")
+    ])
+    if not audit["valid"]:
+        return {"valid": False, "error": f"Audit chain is invalid: {audit['error']}"}
+    events = connection.execute("SELECT * FROM audit_events WHERE hash IN (?,?)",
+                                (row["audit_seal_hash"], json.loads(serialized).get("audit_head"))).fetchall()
+    by_hash = {event["hash"]: event for event in events}
+    created_hash = json.loads(serialized).get("audit_head")
+    created, sealed = by_hash.get(created_hash), by_hash.get(row["audit_seal_hash"])
+    if not created or created["type"] != "review.created":
+        return {"valid": False, "error": "Review creation event is missing"}
+    if not sealed or sealed["type"] != "review.report_sealed":
+        return {"valid": False, "error": "Review seal event is missing"}
+    created_data, seal_data = json.loads(created["data"]), json.loads(sealed["data"])
+    if created_data.get("review_id") != row["id"]:
+        return {"valid": False, "error": "Review creation event identity does not match"}
+    report = json.loads(serialized)
+    if not review_creation_matches(report, created_data, row["id"]):
+        return {"valid": False, "error": "Review creation event does not match the report"}
+    if (seal_data.get("review_id") != row["id"] or seal_data.get("report_hash") != report_hash
+            or seal_data.get("created_event_hash") != created_hash):
+        return {"valid": False, "error": "Review seal does not match the report and creation event"}
+    exported_hash = hashlib.sha256(canonical_json(redact_review(json.loads(serialized))).encode("utf-8")).hexdigest()
+    if seal_data.get("export_hash") != exported_hash:
+        return {"valid": False, "error": "Review seal does not match its redacted export"}
+    return {"valid": True, "report_hash": report_hash, "audit_seal_hash": row["audit_seal_hash"]}
+
+
+def review_creation_matches(report, event_data, review_id):
+    if (not isinstance(report, dict) or not isinstance(event_data, dict)
+            or not isinstance(report.get("tasks"), list)
+            or any(not isinstance(task, dict) or "task" not in task or "snapshot" not in task
+                   for task in report["tasks"])):
+        return False
+    expected_tasks = [{"id": task["task"], "snapshot": task["snapshot"]} for task in report["tasks"]]
+    return (event_data.get("review_id") == review_id
+            and event_data.get("target") == report.get("target")
+            and event_data.get("candidate_tree") == report.get("candidate_tree")
+            and event_data.get("outcome") == report.get("outcome")
+            and event_data.get("out_of_scope") == report.get("out_of_scope")
+            and event_data.get("tasks") == expected_tasks)
+
+
+def verify_audit_entries(entries, expected_head=None):
+    previous = GENESIS_HASH
+    if not isinstance(entries, list) or any(not isinstance(entry, dict) for entry in entries):
+        return {"valid": False, "error": "Audit entries must be JSON objects", "entries": 0}
+    if [entry.get("seq") for entry in entries] != list(range(1, len(entries) + 1)):
+        return {"valid": False, "error": "Audit sequence has a gap or duplicate", "entries": len(entries)}
+    for entry in entries:
+        if (not isinstance(entry.get("timestamp"), (int, float))
+                or not isinstance(entry.get("type"), str)
+                or not isinstance(entry.get("data"), dict)
+                or not isinstance(entry.get("previous_hash"), str)
+                or not isinstance(entry.get("hash"), str)):
+            return {"valid": False, "error": f"Malformed event at sequence {entry.get('seq')}",
+                    "entries": len(entries)}
+        event = {key: entry[key] for key in ("seq", "timestamp", "type", "data", "previous_hash")}
+        if entry["previous_hash"] != previous:
+            return {"valid": False, "error": f"Previous hash mismatch at sequence {entry['seq']}",
+                    "entries": len(entries)}
+        digest = hashlib.sha256(canonical_json(event).encode("utf-8")).hexdigest()
+        if digest != entry.get("hash"):
+            return {"valid": False, "error": f"Event hash mismatch at sequence {entry['seq']}",
+                    "entries": len(entries)}
+        previous = digest
+    if expected_head is not None and previous != expected_head:
+        return {"valid": False, "error": "Trusted anchor does not match the export head", "entries": len(entries)}
+    return {"valid": True, "entries": len(entries), "head": previous}
+
+
+def audit_command(store, action, output=None, input_path=None, anchor=None):
+    if action == "export":
+        entries = store.audit_entries()
+        result = verify_audit_entries(entries)
+        envelope = {"type": "fencelet_audit_export", "schema": 1, "count": len(entries),
+                    "head": result["head"]}
+        contents = "\n".join([canonical_json(envelope), *(canonical_json(entry) for entry in entries)]) + "\n"
+        if output:
+            Path(output).write_text(contents, encoding="utf-8")
+            return {"exported": str(Path(output).resolve()), **result}
+        return {"export": contents, **result}
+    if input_path:
+        lines = Path(input_path).read_text(encoding="utf-8").splitlines()
+        if not lines:
+            raise RuntimeError("Audit export is empty")
+        envelope = json.loads(lines[0])
+        if (not isinstance(envelope, dict) or envelope.get("type") != "fencelet_audit_export"
+                or envelope.get("schema") != 1):
+            raise RuntimeError("Unsupported audit export format")
+        entries = [json.loads(line) for line in lines[1:] if line.strip()]
+        if envelope.get("count") != len(entries):
+            return {"valid": False, "error": "Export entry count does not match header", "entries": len(entries)}
+        return verify_audit_entries(entries, anchor or envelope.get("head"))
+    return verify_audit_entries(store.audit_entries(), anchor)
+
+
+SECRET_VALUE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|authorization)"
+    r"(\s*[:=]\s*)([^\s,;]+)")
+BEARER_VALUE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+")
+USER_PATH = re.compile(r"(?i)(?:[A-Z]:\\Users\\)[^\\\s]+|/(?:home|Users)/[^/\s]+")
+
+
+def redact_text(value):
+    value = BEARER_VALUE.sub("Bearer [REDACTED]", value)
+    value = SECRET_VALUE.sub(r"\1\2[REDACTED]", value)
+    return USER_PATH.sub("[LOCAL_USER_PATH]", value)
+
+
+def redact_review(report):
+    safe = json.loads(canonical_json(report))
+    validation = safe.get("validation")
+    if validation:
+        validation["command"] = [redact_text(str(part)) for part in validation.get("command", [])]
+        validation["output"] = redact_text(validation.get("output", ""))
+    return safe
+
+
+def review_export(store, review_id, output=None, input_path=None, audit_path=None):
+    if input_path:
+        payload = json.loads(Path(input_path).read_text(encoding="utf-8"))
+        if (not isinstance(payload, dict) or payload.get("type") != "fencelet_review_export"
+                or payload.get("schema") != 1 or not isinstance(payload.get("report"), dict)
+                or not isinstance(payload.get("sha256"), str)):
+            raise RuntimeError("Unsupported review export format")
+        digest = hashlib.sha256(canonical_json(payload.get("report")).encode("utf-8")).hexdigest()
+        valid = digest == payload.get("sha256")
+        if audit_path and valid:
+            lines = Path(audit_path).read_text(encoding="utf-8").splitlines()
+            if not lines:
+                raise RuntimeError("Audit export is empty")
+            envelope = json.loads(lines[0])
+            events = [json.loads(line) for line in lines[1:] if line.strip()]
+            if not isinstance(envelope, dict) or envelope.get("type") != "fencelet_audit_export":
+                raise RuntimeError("Unsupported audit export format")
+            ledger = verify_audit_entries(events, envelope.get("head"))
+            by_hash = {event["hash"]: event for event in events}
+            created = by_hash.get(payload.get("report", {}).get("audit_head"))
+            sealed = by_hash.get(payload.get("audit_seal_hash"))
+            exported_report = payload.get("report", {})
+            valid = bool(envelope.get("count") == len(events) and ledger["valid"]
+                         and created and created["type"] == "review.created"
+                         and review_creation_matches(exported_report, created["data"], payload.get("review_id"))
+                         and sealed and sealed["type"] == "review.report_sealed"
+                         and sealed["data"].get("review_id") == payload.get("review_id")
+                         and sealed["data"].get("report_hash") == payload.get("report_sha256")
+                         and sealed["data"].get("export_hash") == digest
+                         and sealed["data"].get("created_event_hash") == created["hash"])
+        return {"valid": valid, "review_id": payload.get("review_id"),
+                "candidate_tree": payload.get("report", {}).get("candidate_tree")}
+    with store.connect() as connection:
+        row = connection.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+    if not row:
+        raise RuntimeError(f"Unknown review {review_id}")
+    with store.connect() as connection:
+        seal_status = verify_review_seal(connection, row)
+    safe_report = redact_review(json.loads(row["report"]))
+    payload = {"type": "fencelet_review_export", "schema": 1, "review_id": review_id,
+               "decision": row["decision"], "report": safe_report,
+               "report_sha256": row["report_hash"], "audit_seal_hash": row["audit_seal_hash"],
+               "sealed": seal_status["valid"],
+               "sha256": hashlib.sha256(canonical_json(safe_report).encode("utf-8")).hexdigest()}
+    contents = canonical_json(payload) + "\n"
+    if output:
+        Path(output).write_text(contents, encoding="utf-8")
+        return {"exported": str(Path(output).resolve()), "review_id": review_id,
+                "candidate_tree": safe_report["candidate_tree"], "sha256": payload["sha256"]}
+    return payload
 
 
 def validate_merge_candidate(store, candidate, task_row, command, timeout, relative_cwd):
@@ -648,6 +1038,7 @@ def stop_task(store, task_id):
         row = store.get(task_id)
         if row["status"] in ACTIVE:
             connection.execute("UPDATE tasks SET stop_requested=1 WHERE id=?", (task_id,))
+            append_audit(connection, "task.stop_requested", {"task_id": task_id})
             return {"task": task_id, "stop_requested": True}
         if row["status"] == "lost":
             if row["server_token"] and process_token(row["server_pid"]) == row["server_token"]:
@@ -706,6 +1097,11 @@ def cleanup_task(store, task_id, discard):
                 arguments.append("--force")
             git(store.root, *arguments, str(path))
         store.update(task_id, status="cleaned", finished=row["finished"] or time.time())
+        with store.connect() as connection:
+            claims = [claim["path"] for claim in connection.execute(
+                "SELECT path FROM path_claims WHERE task_id=?", (task_id,))]
+            connection.execute("DELETE FROM path_claims WHERE task_id=?", (task_id,))
+            append_audit(connection, "task.claims_released", {"task_id": task_id, "paths": claims})
     return {"task": task_id, "status": "cleaned", "branch": row["branch"]}
 
 
@@ -724,6 +1120,8 @@ def main():
     run.add_argument("--base", default="HEAD")
     run.add_argument("--timeout", type=float, default=600)
     run.add_argument("--codex")
+    run.add_argument("--claim", action="append", metavar="PATH",
+                     help="Claim one exact repository-relative file path until cleanup. Repeat as needed.")
     commands.add_parser("status")
     commands.add_parser("open").add_argument("task_id")
     show = commands.add_parser("show")
@@ -735,6 +1133,27 @@ def main():
     check.add_argument("--test-cwd", default=".")
     check.add_argument("--test", nargs=argparse.REMAINDER, metavar="COMMAND")
     check.add_argument("--test-timeout", type=float, default=600)
+    review_command = commands.add_parser("review")
+    review_actions = review_command.add_subparsers(dest="review_action", required=True)
+    review_show = review_actions.add_parser("show")
+    review_show.add_argument("review_id")
+    review_export_parser = review_actions.add_parser("export")
+    review_export_parser.add_argument("review_id")
+    review_export_parser.add_argument("--output")
+    review_verify = review_actions.add_parser("verify")
+    review_verify.add_argument("--input", required=True)
+    review_verify.add_argument("--audit")
+    decision = commands.add_parser("decide")
+    decision.add_argument("review_id")
+    decision.add_argument("--decision", choices=("accept", "decline"), required=True)
+    decision.add_argument("--reason", required=True)
+    audit = commands.add_parser("audit")
+    audit_actions = audit.add_subparsers(dest="audit_action", required=True)
+    audit_export = audit_actions.add_parser("export")
+    audit_export.add_argument("--output")
+    audit_verify = audit_actions.add_parser("verify")
+    audit_verify.add_argument("--input")
+    audit_verify.add_argument("--anchor")
     for name in ("resume", "stop", "_worker"):
         commands.add_parser(name).add_argument("task_id")
     approve = commands.add_parser("approve")
@@ -796,8 +1215,7 @@ def main():
                 raise RuntimeError("Provide a command after --test")
             result = merge_check(store, args.task_ids, args.target, args.test,
                                  args.test_timeout, args.test_cwd)
-            validation_passed = result["validation"] is None or result["validation"]["passed"]
-            exit_code = 0 if result["clean"] and validation_passed else 1
+            exit_code = 0 if result["outcome"] in ("merge_only", "passed") else 1
         elif args.command == "stop":
             result = stop_task(store, args.task_id)
         elif args.command == "cleanup":
@@ -809,7 +1227,38 @@ def main():
                                              (args.decision, args.approval_id)).rowcount
                 if changed != 1:
                     raise RuntimeError("Approval is unknown or has already been decided")
+                approval = connection.execute("SELECT task_id FROM approvals WHERE id=?",
+                                              (args.approval_id,)).fetchone()
+                append_audit(connection, "approval.decided", {
+                    "task_id": approval["task_id"], "approval_id": args.approval_id,
+                    "decision": args.decision})
             result = {"approval": args.approval_id, "decision": args.decision}
+        elif args.command == "review":
+            if args.review_action in ("export", "verify"):
+                result = review_export(store, getattr(args, "review_id", None),
+                                       getattr(args, "output", None), getattr(args, "input", None),
+                                       getattr(args, "audit", None))
+                if result.get("valid") is False:
+                    exit_code = 1
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+                return exit_code
+            with store.connect() as connection:
+                row = connection.execute("SELECT * FROM reviews WHERE id=?", (args.review_id,)).fetchone()
+            if not row:
+                raise RuntimeError(f"Unknown review {args.review_id}")
+            with store.connect() as connection:
+                seal_status = verify_review_seal(connection, row)
+            result = {"review_id": args.review_id, "report": json.loads(row["report"]), "decision": row["decision"],
+                      "reason": row["reason"], "decided": row["decided"],
+                      "report_sha256": row["report_hash"], "audit_seal_hash": row["audit_seal_hash"],
+                      "sealed": seal_status["valid"], "seal_error": seal_status.get("error")}
+        elif args.command == "decide":
+            result = decide_review(store, args.review_id, args.decision, args.reason)
+        elif args.command == "audit":
+            result = audit_command(store, args.audit_action, getattr(args, "output", None),
+                                   getattr(args, "input", None), getattr(args, "anchor", None))
+            if result.get("valid") is False:
+                exit_code = 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return exit_code
     except (RuntimeError, OSError, sqlite3.Error, ValueError) as error:

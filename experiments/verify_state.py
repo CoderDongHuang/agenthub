@@ -182,6 +182,190 @@ class StateChecks(unittest.TestCase):
         finally:
             fencelet.git(row["worktree"], "switch", row["branch"])
 
+    def test_exact_path_claims_are_atomic_and_released_on_cleanup(self):
+        args = SimpleNamespace(task="Claim a file", base="HEAD", timeout=10,
+                               codex=sys.executable, claim=["src/api.py"])
+        owner = fencelet.create_task(self.store, args)
+        self.addCleanup(fencelet.cleanup_task, self.store, owner, True)
+        self.assertEqual(self.store.claims(owner), ["src/api.py"])
+        with self.assertRaisesRegex(RuntimeError, "already claimed"):
+            fencelet.create_task(self.store, SimpleNamespace(
+                task="Same file", base="HEAD", timeout=10, codex=sys.executable,
+                claim=["src/api.py"]))
+        with self.assertRaisesRegex(RuntimeError, "literal repository-relative"):
+            fencelet.create_task(self.store, SimpleNamespace(
+                task="Invalid path", base="HEAD", timeout=10, codex=sys.executable,
+                claim=["../outside.py"]))
+        second = fencelet.create_task(self.store, SimpleNamespace(
+            task="Different file", base="HEAD", timeout=10, codex=sys.executable,
+            claim=["src/ui.py"]))
+        self.addCleanup(fencelet.cleanup_task, self.store, second, True)
+        fencelet.cleanup_task(self.store, owner, True)
+        replacement = fencelet.create_task(self.store, args)
+        self.addCleanup(fencelet.cleanup_task, self.store, replacement, True)
+
+    def test_concurrent_path_claim_conflict_has_one_winner(self):
+        request = SimpleNamespace(task="Concurrent claim", base="HEAD", timeout=10,
+                                  codex=sys.executable, claim=["services/api.py"])
+
+        def create():
+            try:
+                return ("created", fencelet.create_task(self.store, request))
+            except RuntimeError as error:
+                return ("rejected", str(error))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes = list(pool.map(lambda _: create(), range(2)))
+        created = [value for kind, value in outcomes if kind == "created"]
+        rejected = [value for kind, value in outcomes if kind == "rejected"]
+        self.assertEqual(len(created), 1, outcomes)
+        self.assertEqual(len(rejected), 1, outcomes)
+        self.assertIn("already claimed", rejected[0])
+        self.addCleanup(fencelet.cleanup_task, self.store, created[0], True)
+
+    def test_claim_scope_blocks_candidate_acceptance_and_is_reported(self):
+        claimed = fencelet.create_task(self.store, SimpleNamespace(
+            task="Claimed fixture", base="HEAD", timeout=10, codex=sys.executable,
+            claim=["expected.py"]))
+        self.addCleanup(fencelet.cleanup_task, self.store, claimed, True)
+        worktree = Path(self.store.get(claimed)["worktree"])
+        (worktree / "unexpected.py").write_text("value = 1\n", encoding="utf-8")
+        result = self.cli("check", claimed)
+        report = json.loads(result.stdout)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(report["outcome"], "out_of_scope")
+        self.assertEqual(report["out_of_scope"], {claimed: ["unexpected.py"]})
+        self.assertIsNone(report["validation"])
+        self.store.update(claimed, status="completed")
+        with self.assertRaisesRegex(RuntimeError, "passing, tested"):
+            fencelet.decide_review(self.store, report["review_id"], "accept", "review")
+        self.assertEqual(fencelet.decide_review(
+            self.store, report["review_id"], "decline", "Declared path did not match the diff")["decision"], "decline")
+
+    def test_audit_export_verifies_tampering_and_review_acceptance_is_frozen(self):
+        other = fencelet.create_task(self.store, SimpleNamespace(
+            task="Second acceptance fixture", base="HEAD", timeout=10, codex=sys.executable))
+        self.addCleanup(fencelet.cleanup_task, self.store, other, True)
+        first, second = (Path(self.store.get(task)["worktree"]) for task in (self.task_id, other))
+        (first / "example.txt").write_text("first accepted\n", encoding="utf-8")
+        (second / "extra.txt").write_text("second accepted\n", encoding="utf-8")
+        command = [sys.executable, "-c", "from pathlib import Path; "
+                   "assert 'accepted' in Path('example.txt').read_text() and "
+                   "Path('extra.txt').exists()"]
+        checked = self.cli("check", self.task_id, other, "--test", *command)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        report = json.loads(checked.stdout)
+        self.assertEqual(report["outcome"], "passed")
+        self.store.update(self.task_id, status="completed")
+        self.store.update(other, status="completed")
+        accepted = fencelet.decide_review(self.store, report["review_id"], "accept", "Tests and diff reviewed")
+        self.assertEqual(accepted["candidate_tree"], report["candidate_tree"])
+        with self.assertRaisesRegex(RuntimeError, "already decided"):
+            fencelet.decide_review(self.store, report["review_id"], "decline", "Changed my mind")
+        review_file = self.output / "review.json"
+        exported = fencelet.review_export(self.store, report["review_id"], output=review_file)
+        self.assertEqual(exported["candidate_tree"], report["candidate_tree"])
+        shown = self.cli("review", "show", report["review_id"])
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertTrue(json.loads(shown.stdout)["sealed"])
+        self.assertTrue(json.loads(review_file.read_text(encoding="utf-8"))["sealed"])
+        self.assertTrue(fencelet.review_export(
+            self.store, None, input_path=review_file)["valid"])
+        exported_cli = self.cli("review", "export", report["review_id"],
+                                "--output", str(self.output / "review-cli.json"))
+        self.assertEqual(exported_cli.returncode, 0, exported_cli.stderr)
+        exported_review = json.loads(review_file.read_text(encoding="utf-8"))
+        tampered_review = self.output / "review-tampered.json"
+        exported_review["report"]["candidate_tree"] = "0" * 40
+        tampered_review.write_text(json.dumps(exported_review), encoding="utf-8")
+        self.assertFalse(fencelet.review_export(
+            self.store, None, input_path=tampered_review)["valid"])
+        redacted = fencelet.redact_review({"validation": {
+            "command": ["--api-key=secret-value", r"C:\Users\Alice\repo"],
+            "output": "Bearer abc.def api_key: value"}})
+        self.assertIn("[REDACTED]", redacted["validation"]["command"][0])
+        self.assertIn("[LOCAL_USER_PATH]", redacted["validation"]["command"][1])
+        self.assertNotIn("secret-value", json.dumps(redacted, ensure_ascii=False))
+        with self.store.connect() as connection:
+            with self.assertRaisesRegex(Exception, "append-only"):
+                connection.execute("UPDATE audit_events SET type='rewritten' WHERE seq=1")
+            with self.assertRaisesRegex(Exception, "append-only"):
+                connection.execute("DELETE FROM audit_events WHERE seq=1")
+            with self.assertRaisesRegex(Exception, "immutable"):
+                connection.execute("UPDATE reviews SET report='{}' WHERE id=?", (report["review_id"],))
+            with self.assertRaisesRegex(Exception, "retained"):
+                connection.execute("DELETE FROM reviews WHERE id=?", (report["review_id"],))
+
+        export = self.output / "audit.jsonl"
+        self.assertTrue(fencelet.audit_command(self.store, "export", output=export)["valid"])
+        checked_audit = fencelet.audit_command(self.store, "verify", input_path=export)
+        self.assertTrue(checked_audit["valid"])
+        audit_cli = self.cli("audit", "verify", "--input", str(export))
+        self.assertEqual(audit_cli.returncode, 0, audit_cli.stderr)
+        self.assertTrue(fencelet.review_export(
+            self.store, None, input_path=review_file, audit_path=export)["valid"])
+        self.assertFalse(fencelet.review_export(
+            self.store, None, input_path=tampered_review, audit_path=export)["valid"])
+        rebound_tamper = json.loads(review_file.read_text(encoding="utf-8"))
+        rebound_tamper["report"]["candidate_tree"] = "f" * 40
+        rebound_tamper["sha256"] = fencelet.hashlib.sha256(
+            fencelet.canonical_json(rebound_tamper["report"]).encode("utf-8")).hexdigest()
+        rebound_file = self.output / "review-rebound-tamper.json"
+        rebound_file.write_text(json.dumps(rebound_tamper), encoding="utf-8")
+        self.assertFalse(fencelet.review_export(
+            self.store, None, input_path=rebound_file, audit_path=export)["valid"])
+        entries = export.read_text(encoding="utf-8").splitlines()
+        envelope, event = json.loads(entries[0]), json.loads(entries[1])
+        valid_export = self.output / "audit-anchor-valid.jsonl"
+        valid_export.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        self.assertFalse(fencelet.audit_command(
+            self.store, "verify", input_path=valid_export, anchor="f" * 64)["valid"])
+        event["data"]["decision"] = "decline"
+        entries[1] = json.dumps(event, ensure_ascii=False)
+        export.write_text("\n".join(entries) + "\n", encoding="utf-8")
+        self.assertFalse(fencelet.audit_command(self.store, "verify", input_path=export)["valid"])
+        self.assertFalse(fencelet.verify_audit_entries([{"seq": 1}])["valid"])
+        audit_cli = self.cli("audit", "verify", "--input", str(export))
+        self.assertEqual(audit_cli.returncode, 1)
+        self.assertFalse(fencelet.review_export(
+            self.store, None, input_path=review_file, audit_path=export)["valid"])
+        review_cli = self.cli("review", "verify", "--input", str(tampered_review))
+        self.assertEqual(review_cli.returncode, 1)
+        stale = self.cli("check", self.task_id, other, "--test", *command)
+        stale_report = json.loads(stale.stdout)
+        (first / "example.txt").write_text("changed after review\n", encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "changed after this review"):
+            fencelet.decide_review(self.store, stale_report["review_id"], "accept", "Review stale candidate")
+
+    def test_review_acceptance_requires_completed_tasks_and_unchanged_target(self):
+        worktree = Path(self.store.get(self.task_id)["worktree"])
+        (worktree / "valid.py").write_text("value = 1\n", encoding="utf-8")
+        checked = self.cli("check", self.task_id, "--test", sys.executable, "-B", "-c",
+                           "from pathlib import Path; assert Path('valid.py').read_text()")
+        report = json.loads(checked.stdout)
+        self.assertEqual(report["outcome"], "passed")
+        with self.assertRaisesRegex(RuntimeError, "not completed"):
+            fencelet.decide_review(self.store, report["review_id"], "accept", "Needs complete task")
+        self.store.update(self.task_id, status="completed")
+        (self.repository / "target-moved.txt").write_text("new target\n", encoding="utf-8")
+        fencelet.git(self.repository, "add", "target-moved.txt")
+        fencelet.git(self.repository, "commit", "-m", "Move review target")
+        with self.assertRaisesRegex(RuntimeError, "target moved"):
+            fencelet.decide_review(self.store, report["review_id"], "accept", "Stale target")
+
+    def test_acceptance_rejects_a_report_that_no_longer_matches_its_seal(self):
+        checked = self.cli("check", self.task_id, "--test", sys.executable, "-c", "pass")
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        report = json.loads(checked.stdout)
+        with self.store.connect() as connection:
+            connection.execute("DROP TRIGGER reviews_report_no_update")
+            connection.execute("UPDATE reviews SET report=report || ' ' WHERE id=?", (report["review_id"],))
+            connection.execute("""CREATE TRIGGER reviews_report_no_update
+                BEFORE UPDATE OF id,created,report,report_hash,audit_seal_hash ON reviews
+                BEGIN SELECT RAISE(ABORT, 'sealed review reports are immutable'); END""")
+        with self.assertRaisesRegex(RuntimeError, "Stored report hash does not match"):
+            fencelet.decide_review(self.store, report["review_id"], "accept", "Reject a modified report")
+
     def test_interrupted_creation_and_worker_pid_reuse(self):
         self.store.update(self.task_id, status="creating", worker_pid=None,
                           worker_token=None, created=time.time() - 30)
