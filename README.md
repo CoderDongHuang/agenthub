@@ -94,7 +94,9 @@ python fencelet.py --repo $repo init --clear-shared-node-modules
 
 第一条为后续任务启用共享，第二条用于关闭。已有任务沿用创建时的设置。源目录需有 `package.json` 和 `node_modules`，清单和锁文件须一致，Git 须忽略依赖目录。Windows 使用 junction，其他系统使用目录符号链接。共享配置不一致的任务不能一起运行验证命令。
 
-Sharing is opt-in. Installation, deletion and cache writes can affect all tasks and the source checkout. Use separate dependencies when the tasks need different versions.
+在 Linux 上，Git 按文件处理符号链接。请在目标仓库的 Git 忽略规则中使用 `node_modules`，仅写 `node_modules/` 会漏掉链接本身。Fencelet 会在创建链接前检查，防止把本机路径带进快照。
+
+Sharing is opt-in. Installation, deletion and cache writes can affect all tasks and the source checkout. Use separate dependencies when the tasks need different versions. On Linux, ignore `node_modules` without a trailing slash so Git also ignores the symlink.
 
 ## 验证 / Verification
 

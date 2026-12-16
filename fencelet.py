@@ -275,9 +275,14 @@ def prepare_node_modules(store, row):
         raise RuntimeError(f"Dependency package directory is missing from task: {destination.parent}")
     if not destination.parent.resolve().is_relative_to(worktree.resolve()):
         raise RuntimeError("Dependency package directory resolves outside the task worktree")
-    ignored = git(worktree, "check-ignore", "-q", "--", destination.relative_to(worktree).as_posix() + "/", allowed=(0, 1))
+    # Git treats a POSIX symlink as a file, even if its target is a directory.
+    # Check the link name itself before creating it and when resuming a task.
+    ignore_path = destination.relative_to(worktree).as_posix()
+    if os.name == "nt":
+        ignore_path += "/"
+    ignored = git(worktree, "check-ignore", "-q", "--", ignore_path, allowed=(0, 1))
     if ignored.returncode != 0:
-        raise RuntimeError(f"Dependency directory is not ignored by Git: {destination}")
+        raise RuntimeError(f"Git must ignore {ignore_path}. Use a node_modules pattern without a trailing slash for symlinks.")
     if os.path.lexists(destination):
         attributes = getattr(os.lstat(destination), "st_file_attributes", 0)
         is_link = destination.is_symlink() or bool(attributes & 0x400)

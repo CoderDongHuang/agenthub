@@ -220,7 +220,8 @@ class StateChecks(unittest.TestCase):
         fencelet.git(repository, "init", "-b", "main")
         fencelet.git(repository, "config", "user.name", "Fencelet Verification")
         fencelet.git(repository, "config", "user.email", "verification@localhost")
-        (repository / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        pattern = "node_modules/" if os.name == "nt" else "node_modules"
+        (repository / ".gitignore").write_text(pattern + "\n", encoding="utf-8")
         package = repository / "frontend"
         package.mkdir()
         (package / "package.json").write_text('{"name":"fixture"}\n', encoding="utf-8")
@@ -244,6 +245,13 @@ class StateChecks(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "differs"):
                 fencelet.prepare_node_modules(store, store.get(task))
             task_lock.write_bytes((package / "package-lock.json").read_bytes())
+            if os.name != "nt":
+                ignore = worktree / ".gitignore"
+                ignore.write_text("node_modules/\n", encoding="utf-8")
+                with self.assertRaisesRegex(RuntimeError, "without a trailing slash"):
+                    fencelet.prepare_node_modules(store, store.get(task))
+                self.assertFalse(os.path.lexists(worktree / "frontend/node_modules"))
+                ignore.write_text(pattern + "\n", encoding="utf-8")
             original_popen = subprocess.Popen
 
             def fake_worker(arguments, **kwargs):
