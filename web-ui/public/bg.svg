@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-labelledby="title">
-  <title id="title">AgentHub</title>
-  <rect width="64" height="64" rx="10" fill="#26352d"/>
-  <path d="M17 43 29 16h7l12 27h-8l-2.3-5.7H26.8L24.5 43H17Zm12.1-12h6.3l-3.1-8-3.2 8Z" fill="#f5f7f2"/>
-  <circle cx="48" cy="16" r="6" fill="#db6d4b"/>
-  <path d="M43 20 38 25" stroke="#db6d4b" stroke-width="3" stroke-linecap="round"/>
-</svg>
