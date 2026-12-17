@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "claims_required": false,
+  "validation": {
+    "command": ["python", "-B", "-m", "unittest", "discover", "-s", "tests"],
+    "cwd": ".",
+    "timeout_seconds": 600,
+    "environment": "sanitized"
+  }
+}

@@ -1,121 +1,28 @@
-name: CI
+name: Fencelet
 
 on:
+  pull_request:
   push:
     branches: [main]
-  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
-  web:
-    runs-on: ubuntu-latest
+  offline:
+    name: Offline regression on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: 22.19.0
-          cache: npm
-          cache-dependency-path: web-ui/package-lock.json
-      - run: npm ci
-        working-directory: web-ui
-      - run: npm run build
-        working-directory: web-ui
-        env:
-          VITE_DIAGNOSTICS_DEMO: 'false'
-      - run: node scripts/check-production.mjs
-        working-directory: web-ui
-      - run: npx playwright install --with-deps chromium
-        working-directory: web-ui
-      - run: npx playwright test e2e/workflow-diagnostics.spec.ts e2e/dashboard-status.spec.ts
-        working-directory: web-ui
-        env:
-          E2E_BASE_URL: http://127.0.0.1:5178
-      - uses: actions/upload-artifact@v4
-        if: failure()
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
-          name: workflow-browser-failures
-          path: web-ui/test-results
-
-  java:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: pgvector/pgvector:pg16
-        ports:
-          - 5432:5432
-        env:
-          POSTGRES_DB: agenthub_test
-          POSTGRES_USER: agenthub_test
-          POSTGRES_PASSWORD: isolated_test_only
-        options: >-
-          --health-cmd "pg_isready -U agenthub_test -d agenthub_test"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      WORKFLOW_TEST_JDBC_URL: jdbc:postgresql://localhost:5432/agenthub_test
-      WORKFLOW_TEST_DB_USER: agenthub_test
-      WORKFLOW_TEST_DB_PASSWORD: isolated_test_only
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-      - run: mvn --batch-mode test
-        working-directory: java-console
-
-  python:
-    runs-on: ubuntu-22.04
-    services:
-      postgres:
-        image: postgres:16
-        ports:
-          - 5432:5432
-        env:
-          POSTGRES_DB: agenthub_test
-          POSTGRES_USER: agenthub_test
-          POSTGRES_PASSWORD: isolated_test_only
-        options: >-
-          --health-cmd "pg_isready -U agenthub_test -d agenthub_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      AGENTHUB_DEMO_MODE: 'true'
-      AGENTHUB_INTERNAL_TOKEN: ci-internal-token-at-least-32-characters
-      REDIS_URL: redis://localhost:6379/0
-      WORKFLOW_TEST_DSN: postgresql://agenthub_test:isolated_test_only@127.0.0.1:5432/agenthub_test
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11.9'
-          cache: pip
-          cache-dependency-path: python-engine/requirements.txt
-      - run: python -m pip install -r requirements.txt
-        working-directory: python-engine
-      - run: python -m pytest -q
-        working-directory: python-engine
-
-  ecosystem-delivery:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: azure/setup-kubectl@v4
-        with:
-          version: v1.31.0
-      - run: kubectl kustomize deploy/kubernetes/base > /dev/null
-      - run: kubectl kustomize deploy/kubernetes/overlays/region-primary > /dev/null
-      - run: kubectl kustomize deploy/kubernetes/overlays/region-secondary > /dev/null
-      - run: docker compose config --quiet
-      - run: docker build -f java-console/Dockerfile -t agenthub/java-console:ci .
-      - run: docker build -f python-engine/Dockerfile -t agenthub/python-engine:ci .
-      - run: docker build -f web-ui/Dockerfile -t agenthub/web-ui:ci .
+          python-version: '3.12'
+      - run: python -m compileall -q fencelet.py agenthub.py codex_client.py experiments
+      - run: python experiments/verify_state.py
