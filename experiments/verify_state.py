@@ -123,6 +123,50 @@ class StateChecks(unittest.TestCase):
         self.assertEqual(report["outcome"], "timed_out")
         self.assertEqual(fencelet.git(self.repository, "worktree", "list", "--porcelain").stdout.count("worktree "), 3)
 
+    def test_validation_uses_sanitized_environment_and_rejects_checkout_mutation(self):
+        previous = os.environ.get("FENCELET_TEST_SECRET")
+        os.environ["FENCELET_TEST_SECRET"] = "do-not-pass"
+        self.addCleanup(lambda: os.environ.__setitem__("FENCELET_TEST_SECRET", previous)
+                        if previous is not None else os.environ.pop("FENCELET_TEST_SECRET", None))
+        command = [sys.executable, "-c", "import os; assert 'FENCELET_TEST_SECRET' not in os.environ"]
+        report = json.loads(self.cli("check", self.task_id, "--test", *command).stdout)
+        self.assertEqual(report["outcome"], "passed", report)
+        self.assertEqual(report["validation"]["environment"], "sanitized")
+        self.assertIsNotNone(report["validation"]["removed_environment_hash"])
+        mutating = [sys.executable, "-c", "from pathlib import Path; Path('mutation.txt').write_text('changed')"]
+        result = self.cli("check", self.task_id, "--test", *mutating)
+        self.assertEqual(result.returncode, 1)
+        mutated = json.loads(result.stdout)
+        self.assertEqual(mutated["outcome"], "failed")
+        self.assertTrue(mutated["validation"]["candidate_modified"])
+
+    def test_repository_policy_pins_validation_and_requires_claims(self):
+        policy_path = self.repository / fencelet.POLICY_FILENAME
+        policy_path.write_text(json.dumps({
+            "version": 1,
+            "claims_required": True,
+            "validation": {"command": [sys.executable, "-c", "pass"],
+                            "cwd": ".", "timeout_seconds": 5, "environment": "sanitized"}
+        }), encoding="utf-8")
+        self.addCleanup(policy_path.unlink)
+        shown = self.cli("policy", "show")
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertEqual(json.loads(shown.stdout)["claims_required"], True)
+        result = self.cli("check", self.task_id)
+        self.assertEqual(result.returncode, 1)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["outcome"], "policy_violation")
+        self.assertTrue(report["policy"]["claims_required"])
+        self.store.update(self.task_id, status="completed")
+        policy_path.write_text(policy_path.read_text(encoding="utf-8").replace('"timeout_seconds": 5',
+                                                                            '"timeout_seconds": 6'),
+                               encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "policy changed"):
+            fencelet.decide_review(self.store, report["review_id"], "accept", "Reject stale policy")
+        mismatch = self.cli("check", self.task_id, "--test", sys.executable, "-c", "different")
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertIn("does not match", mismatch.stderr)
+
     def test_clean_git_merge_can_break_a_cross_file_contract(self):
         other = fencelet.create_task(self.store, SimpleNamespace(
             task="Consumer", base="HEAD", timeout=10, codex=sys.executable))

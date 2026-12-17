@@ -74,7 +74,13 @@ python fencelet.py --repo $repo review export $reviewId --output review.json
 python fencelet.py --repo $repo review verify --input review.json
 ```
 
-可用 `--test-cwd backend` 指定候选内的工作目录，用 `--test-timeout 600` 设置秒数。把所有选项放在 `--test` 前，每次运行一个命令。只运行你信任的验证命令，命令继承本机环境，可能产生外部副作用。
+可用 `--test-cwd backend` 指定候选内的工作目录，用 `--test-timeout 600` 设置秒数。把所有选项放在 `--test` 前，每次运行一个命令。默认验证进程使用脱敏环境，会移除常见密钥变量并在报告中记录脱敏模式。若仓库根目录存在 `fencelet.policy.json`，它会固定验证命令、工作目录、超时、环境模式和是否必须声明路径，命令不匹配会拒绝审查。可复制 `fencelet.policy.example.json` 后按项目修改，再重命名为 `fencelet.policy.json`。
+
+Use `--test-cwd backend` to select a directory inside the candidate and `--test-timeout 600` to set seconds. Put all options before `--test`. Validation commands run with a sanitized environment by default. Common secret variables are removed and the report records the environment mode. If the repository contains `fencelet.policy.json`, it pins the command, working directory, timeout, environment mode and whether claims are required. A mismatched command is rejected. `fencelet.policy.example.json` is a starting point.
+
+验证命令不得修改候选工作树。若测试写入跟踪或未跟踪文件，报告会标记 `candidate_modified` 并判定失败。该检查不覆盖被忽略文件、外部网络、副作用或共享依赖源目录。
+
+Validation commands must leave the candidate checkout unchanged. Writes to tracked or untracked files set `candidate_modified` and fail the validation. Ignored files, external network effects and writes through shared dependency directories are outside this check.
 
 ## 审批、停止与恢复 / Task controls
 
@@ -142,3 +148,14 @@ The ledger hashes events in append order. Save the export head separately to det
 审查报告单独导出，默认遮盖常见密钥字段、Bearer 值和本机用户路径。摘要能发现导出后的内容变化，但遮盖规则无法识别所有秘密。分享前仍要人工检查文件名和验证输出。原始任务及 Codex 事件日志继续留在本机。
 
 Review exports redact common credential fields, bearer values and local user paths. The digest detects edits while unchanged, but redaction cannot identify every secret. Inspect filenames and validation output before sharing. Raw task and Codex event logs remain local.
+
+## 策略与能力检查 / Policy and capability checks
+
+```powershell
+Copy-Item fencelet.policy.example.json fencelet.policy.json
+python fencelet.py --repo $repo policy show
+```
+
+策略文件应提交到目标项目并通过代码审查。它固定一条可重复的组合验证命令。`claims_required` 只要求任务在派发时声明至少一个精确路径，仍不会限制 Agent 运行时写入。当前适配器没有操作系统级文件、网络或凭证沙箱，也没有调用前费用熔断。
+
+Commit the policy file with the project and review it like code. It pins one reproducible combined validation command. `claims_required` requires each reviewed task to declare at least one exact path, but it does not restrict Agent writes at runtime. The current adapter still lacks operating-system file, network or credential sandboxing and pre-call cost reservations.

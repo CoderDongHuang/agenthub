@@ -25,10 +25,66 @@ ACTIVE = ("starting", "running", "waiting_approval")
 TASK_NAMESPACE = "fencelet"
 LEGACY_NAMESPACE = "agenthub"
 GENESIS_HASH = "0" * 64
+POLICY_FILENAME = "fencelet.policy.json"
+SENSITIVE_ENV = re.compile(
+    r"(?i)(?:^|_)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth(?:entication|orization)?|password|passwd|secret|private[_-]?key|signing[_-]?key|aws[_-]?secret|github[_-]?token)(?:$|_)")
 
 
 def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def load_policy(store):
+    path = store.root / POLICY_FILENAME
+    if not path.is_file():
+        return None
+    raw = path.read_text(encoding="utf-8")
+    try:
+        policy = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f"Invalid {POLICY_FILENAME}: {error}") from error
+    if not isinstance(policy, dict) or policy.get("version") != 1:
+        raise RuntimeError(f"{POLICY_FILENAME} must be a JSON object with version 1")
+    validation = policy.get("validation")
+    if validation is not None:
+        if not isinstance(validation, dict):
+            raise RuntimeError(f"{POLICY_FILENAME}.validation must be an object")
+        command = validation.get("command")
+        if not isinstance(command, list) or not command or any(not isinstance(part, str) or not part for part in command):
+            raise RuntimeError(f"{POLICY_FILENAME}.validation.command must be a non-empty string array")
+        cwd = validation.get("cwd", ".")
+        if not isinstance(cwd, str) or not cwd or Path(cwd).is_absolute() or Path(cwd).drive:
+            raise RuntimeError(f"{POLICY_FILENAME}.validation.cwd must be a relative directory")
+        timeout = validation.get("timeout_seconds", 600)
+        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+            raise RuntimeError(f"{POLICY_FILENAME}.validation.timeout_seconds must be positive")
+        environment = validation.get("environment", "sanitized")
+        if environment not in ("sanitized", "inherited"):
+            raise RuntimeError(f"{POLICY_FILENAME}.validation.environment must be sanitized or inherited")
+    claims_required = policy.get("claims_required", False)
+    if not isinstance(claims_required, bool):
+        raise RuntimeError(f"{POLICY_FILENAME}.claims_required must be boolean")
+    return {"path": str(path), "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "version": 1, "claims_required": claims_required,
+            "validation": validation and {"command": list(validation["command"]),
+                "cwd": validation.get("cwd", "."), "timeout_seconds": validation.get("timeout_seconds", 600),
+                "environment": validation.get("environment", "sanitized")}}
+
+
+def validation_environment(mode="sanitized"):
+    if mode == "inherited":
+        return dict(os.environ), "inherited", None
+    environment = {name: value for name, value in os.environ.items() if not SENSITIVE_ENV.search(name)}
+    removed = sorted(set(os.environ) - set(environment))
+    environment["FENCELET_VALIDATION_ENV"] = "sanitized"
+    removed_hash = hashlib.sha256(canonical_json(removed).encode("utf-8")).hexdigest()
+    return environment, "sanitized", removed_hash
+
+
+def public_policy(policy):
+    if policy is None:
+        return None
+    return {key: value for key, value in policy.items() if key != "path"}
 
 
 def append_audit(connection, event_type, data):
@@ -674,16 +730,16 @@ def show_task(store, task_id, include_diff=False):
     return result
 
 
-def merge_check(store, task_ids, target, test_command=None, test_timeout=600, test_cwd="."):
+def merge_check(store, task_ids, target, test_command=None, test_timeout=600, test_cwd=".", validation_policy=None):
     if not task_ids:
         raise RuntimeError("Provide at least one task for a merge check")
     if len(set(task_ids)) != len(task_ids):
         raise RuntimeError("Each task may appear only once in a merge check")
     with store.review(task_ids) as rows:
-        return merge_snapshots(store, task_ids, rows, target, test_command, test_timeout, test_cwd)
+        return merge_snapshots(store, task_ids, rows, target, test_command, test_timeout, test_cwd, validation_policy)
 
 
-def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeout=600, test_cwd="."):
+def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeout=600, test_cwd=".", validation_policy=None):
     target_commit = git(store.root, "rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}").stdout.strip()
     entries = []
     owners = collections.defaultdict(list)
@@ -716,16 +772,21 @@ def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeo
               "source_has_uncommitted_changes": bool(git(store.root, "status", "--porcelain").stdout),
               "tasks": entries, "modified_file_overlap": {name: ids for name, ids in owners.items() if len(ids) > 1},
               "merge_order": task_ids, "checks": checks, "clean": clean, "validation": None,
-              "out_of_scope": out_of_scope}
+              "out_of_scope": out_of_scope, "policy": validation_policy}
     # The tree identifies the checked content independently of snapshot timestamps.
     result["candidate_tree"] = tree if clean else None
-    result["outcome"] = ("conflict" if not clean else "out_of_scope" if out_of_scope else "merge_only")
-    if clean and test_command and not out_of_scope:
+    policy_violation = bool(validation_policy and validation_policy.get("claims_required")
+                            and any(not entry["claimed_paths"] for entry in entries))
+    result["policy_violation"] = policy_violation
+    result["outcome"] = ("conflict" if not clean else "policy_violation" if policy_violation
+                          else "out_of_scope" if out_of_scope else "merge_only")
+    if clean and test_command and not out_of_scope and not policy_violation:
         if len({row["shared_node_modules"] for row in rows}) > 1:
             raise RuntimeError("Tasks use different shared dependency settings. Cannot select a shared environment.")
         candidate_row = dict(rows[0], worktree=None)
+        environment_mode = ((validation_policy or {}).get("validation") or {}).get("environment", "sanitized")
         result["validation"] = validate_merge_candidate(store, candidate, candidate_row,
-                                                        test_command, test_timeout, test_cwd)
+                                                        test_command, test_timeout, test_cwd, environment_mode)
         validation = result["validation"]
         result["outcome"] = ("timed_out" if validation["timed_out"] else
                              "passed" if validation["passed"] else "failed")
@@ -758,6 +819,9 @@ def decide_review(store, review_id, decision, reason):
             seal = verify_review_seal(connection, row)
             if not seal["valid"]:
                 raise RuntimeError(f"Review report is not verifiably sealed: {seal['error']}")
+            current_policy = public_policy(load_policy(store))
+            if current_policy != report.get("policy"):
+                raise RuntimeError("Repository policy changed after this review. Run check again.")
             if report["outcome"] != "passed" or not report["validation"] or not report["validation"]["passed"]:
                 raise RuntimeError("Only a passing, tested candidate can be accepted")
             if (report["source_has_uncommitted_changes"] or report["out_of_scope"]
@@ -968,7 +1032,7 @@ def review_export(store, review_id, output=None, input_path=None, audit_path=Non
     return payload
 
 
-def validate_merge_candidate(store, candidate, task_row, command, timeout, relative_cwd):
+def validate_merge_candidate(store, candidate, task_row, command, timeout, relative_cwd, environment_mode="sanitized"):
     with tempfile.TemporaryDirectory(prefix="validation-", dir=store.directory) as temporary:
         directory = Path(temporary).resolve()
         checkout = directory / "checkout"
@@ -984,23 +1048,33 @@ def validate_merge_candidate(store, candidate, task_row, command, timeout, relat
             dependency = prepare_node_modules(store, validation_row)
             started = time.monotonic()
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            environment, environment_policy, removed_environment_hash = validation_environment(environment_mode)
             process = subprocess.Popen(command, cwd=working_directory, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                        errors="replace", creationflags=flags,
-                                       start_new_session=os.name != "nt")
+                                       start_new_session=os.name != "nt", env=environment)
             try:
                 output, _ = process.communicate(timeout=timeout)
-                return {"command": command, "cwd": relative_cwd, "passed": process.returncode == 0,
+                mutation = bool(git(checkout, "status", "--porcelain", "--untracked-files=all").stdout)
+                passed = process.returncode == 0 and not mutation
+                if mutation:
+                    output = (output + "\nFencelet rejected validation because the candidate checkout was modified.\n").strip()
+                return {"command": command, "cwd": relative_cwd, "passed": passed,
                         "exit_code": process.returncode, "timed_out": False,
                         "elapsed_seconds": round(time.monotonic() - started, 1),
                         "shared_node_modules": dependency,
-                        "output": output[-12000:]}
+                        "environment": environment_policy,
+                        "removed_environment_hash": removed_environment_hash,
+                        "candidate_modified": mutation, "output": output[-12000:]}
             except subprocess.TimeoutExpired:
                 terminate_tree(process.pid)
                 output, _ = process.communicate()
                 return {"command": command, "cwd": relative_cwd, "passed": False, "exit_code": None,
                         "timed_out": True, "elapsed_seconds": round(time.monotonic() - started, 1),
-                        "shared_node_modules": dependency, "output": output[-12000:]}
+                        "shared_node_modules": dependency, "environment": environment_policy,
+                        "removed_environment_hash": removed_environment_hash,
+                        "candidate_modified": bool(git(checkout, "status", "--porcelain", "--untracked-files=all").stdout),
+                        "output": output[-12000:]}
         finally:
             if checkout.resolve().parent != directory:
                 raise RuntimeError("Temporary validation checkout path changed")
@@ -1133,6 +1207,9 @@ def main():
     check.add_argument("--test-cwd", default=".")
     check.add_argument("--test", nargs=argparse.REMAINDER, metavar="COMMAND")
     check.add_argument("--test-timeout", type=float, default=600)
+    policy_command = commands.add_parser("policy")
+    policy_actions = policy_command.add_subparsers(dest="policy_action", required=True)
+    policy_actions.add_parser("show")
     review_command = commands.add_parser("review")
     review_actions = review_command.add_subparsers(dest="review_action", required=True)
     review_show = review_actions.add_parser("show")
@@ -1207,14 +1284,34 @@ def main():
         elif args.command == "show":
             store.reconcile()
             result = show_task(store, args.task_id, args.diff)
+        elif args.command == "policy":
+            policy = load_policy(store)
+            if not policy:
+                raise RuntimeError(f"No {POLICY_FILENAME} found at repository root")
+            result = policy
         elif args.command == "check":
             store.reconcile()
+            policy = load_policy(store)
+            configured = policy and policy.get("validation")
+            if configured:
+                if args.test is not None and args.test != configured["command"]:
+                    raise RuntimeError("The command supplied to --test does not match fencelet.policy.json")
+                if args.test is None:
+                    args.test = configured["command"]
+                if args.test_cwd != "." and args.test_cwd != configured["cwd"]:
+                    raise RuntimeError("--test-cwd does not match fencelet.policy.json")
+                if args.test_cwd == ".":
+                    args.test_cwd = configured["cwd"]
+                if args.test_timeout != 600 and args.test_timeout != configured["timeout_seconds"]:
+                    raise RuntimeError("--test-timeout does not match fencelet.policy.json")
+                if args.test_timeout == 600:
+                    args.test_timeout = configured["timeout_seconds"]
             if not math.isfinite(args.test_timeout) or args.test_timeout <= 0:
                 raise RuntimeError("Test timeout must be finite and positive")
             if args.test is not None and not args.test:
                 raise RuntimeError("Provide a command after --test")
             result = merge_check(store, args.task_ids, args.target, args.test,
-                                 args.test_timeout, args.test_cwd)
+                                 args.test_timeout, args.test_cwd, public_policy(policy))
             exit_code = 0 if result["outcome"] in ("merge_only", "passed") else 1
         elif args.command == "stop":
             result = stop_task(store, args.task_id)
