@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -166,6 +167,84 @@ class StateChecks(unittest.TestCase):
         mismatch = self.cli("check", self.task_id, "--test", sys.executable, "-c", "different")
         self.assertEqual(mismatch.returncode, 1)
         self.assertIn("does not match", mismatch.stderr)
+
+    def write_policy(self, **fields):
+        path = self.repository / fencelet.POLICY_FILENAME
+        path.write_text(json.dumps({"version": 1, **fields}), encoding="utf-8")
+        self.addCleanup(path.unlink, missing_ok=True)
+        return path
+
+    def test_policy_requires_trust_and_exact_arguments(self):
+        command = [sys.executable, "-B", "-c", "print('trusted')"]
+        path = self.write_policy(validation={"command": command, "timeout_seconds": 5})
+        digest = fencelet.load_policy(self.store)["sha256"]
+        bare = self.cli("check", self.task_id)
+        self.assertEqual(json.loads(bare.stdout)["outcome"], "merge_only")
+        for options in (["--test-timeout", "600"], ["--test-cwd", "bad"], ["--policy-sha256", "bad"]):
+            rejected = self.cli("check", self.task_id, *options)
+            self.assertIn("does not match", rejected.stderr)
+        result = self.cli("check", self.task_id, "--policy-sha256", digest)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["validation"]["timeout_seconds"], 5)
+        self.assertEqual(report["validation"]["output"].strip(), "trusted")
+        self.assertNotIn("validation", report["policy"])
+        self.assertNotIn("path", report["policy"])
+        path.write_text(json.dumps({"version": 1, "validation": {
+            "command": command, "environment": "inherited"}}), encoding="utf-8")
+        with self.assertRaisesRegex(RuntimeError, "requires a reviewed"):
+            fencelet.merge_check(self.store, [self.task_id], "HEAD", command)
+        with self.assertRaisesRegex(RuntimeError, "policy changed"):
+            fencelet.decide_review(self.store, report["review_id"], "accept", "stale")
+
+    def test_fail_closed_policy_and_early_claim_requirement(self):
+        path = self.write_policy(claims_required=True)
+        before = len(self.store.tasks())
+        result = self.cli("run", "--task", "no claims", "--codex", sys.executable)
+        self.assertIn("requires at least one --claim", result.stderr)
+        self.assertEqual(len(self.store.tasks()), before)
+        with self.assertRaisesRegex(RuntimeError, "requires at least one --claim"):
+            fencelet.launch(self.store, self.task_id)
+        for raw in ('{"version":true}', '{"version":1,"hard_cost_limit":5}',
+                    '{"version":1,"version":1}', '{"version":1,"stop_at_reported_tokens":false}',
+                    '{"version":1,"validation":{"command":["test"],"timeout_seconds":true}}'):
+            path.write_text(raw, encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                fencelet.load_policy(self.store)
+
+    def test_validation_cannot_commit_away_changes_or_inherit_arbitrary_variables(self):
+        command = [sys.executable, "-c", "import os,subprocess; "
+                   "assert 'UNRELATED_VALUE' not in os.environ; "
+                   "subprocess.run(['git','commit','--allow-empty','-m','test'],check=True)"]
+        result = self.cli("check", self.task_id, "--test", *command,
+                          environment=dict(os.environ, UNRELATED_VALUE="fixture"))
+        report = json.loads(result.stdout)
+        self.assertEqual(report["validation"]["exit_code"], 0, report)
+        self.assertTrue(report["validation"]["candidate_modified"])
+        self.assertEqual(report["outcome"], "failed")
+
+    def test_external_signature_binds_the_exact_audit_bytes_and_signer(self):
+        report = fencelet.merge_check(self.store, [self.task_id], "HEAD")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ledger, review = root / "events.jsonl", root / "review.json"
+            fencelet.audit_command(self.store, "export", output=ledger)
+            fencelet.review_export(self.store, report["review_id"], output=review)
+            key = root / "test-only"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+            allowed = root / "allowed_signers"
+            allowed.write_text("fixture " + key.with_suffix(".pub").read_text(), encoding="utf-8")
+            subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", "fencelet-audit",
+                            str(ledger)], check=True, capture_output=True)
+            options = ["--signature", str(ledger) + ".sig", "--allowed-signers", str(allowed), "--signer"]
+            for args in (["audit", "verify", "--input", str(ledger)],
+                         ["review", "verify", "--input", str(review), "--audit", str(ledger)]):
+                result = self.cli(*args, *options, "fixture")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["valid"])
+                self.assertEqual(self.cli(*args, *options, "unknown").returncode, 1)
+            ledger.write_bytes(ledger.read_bytes() + b"\n")
+            self.assertEqual(self.cli("audit", "verify", "--input", str(ledger), *options, "fixture").returncode, 1)
 
     def test_clean_git_merge_can_break_a_cross_file_contract(self):
         other = fencelet.create_task(self.store, SimpleNamespace(
@@ -348,12 +427,27 @@ class StateChecks(unittest.TestCase):
         self.assertEqual(audit_cli.returncode, 0, audit_cli.stderr)
         self.assertTrue(fencelet.review_export(
             self.store, None, input_path=review_file, audit_path=export)["valid"])
+        anchored = self.cli("review", "verify", "--input", str(review_file),
+                            "--audit", str(export), "--anchor", checked_audit["head"])
+        self.assertEqual(anchored.returncode, 0, anchored.stderr)
+        self.assertFalse(fencelet.review_export(
+            None, None, input_path=review_file, audit_path=export, anchor="f" * 64)["valid"])
+        forged = json.loads(review_file.read_text(encoding="utf-8"))
+        forged["decision"] = "decline"
+        forged["export_sha256"] = fencelet.export_digest(forged)
+        decision_file = self.output / "forged-decision.json"
+        decision_file.write_text(json.dumps(forged), encoding="utf-8")
+        self.assertFalse(fencelet.review_export(None, None, input_path=decision_file, audit_path=export)["valid"])
+        with self.store.connect() as connection:
+            with self.assertRaisesRegex(fencelet.sqlite3.IntegrityError, "decision is final"):
+                connection.execute("UPDATE reviews SET decision=NULL WHERE id=?", (report["review_id"],))
         self.assertFalse(fencelet.review_export(
             self.store, None, input_path=tampered_review, audit_path=export)["valid"])
         rebound_tamper = json.loads(review_file.read_text(encoding="utf-8"))
         rebound_tamper["report"]["candidate_tree"] = "f" * 40
         rebound_tamper["sha256"] = fencelet.hashlib.sha256(
             fencelet.canonical_json(rebound_tamper["report"]).encode("utf-8")).hexdigest()
+        rebound_tamper["export_sha256"] = fencelet.export_digest(rebound_tamper)
         rebound_file = self.output / "review-rebound-tamper.json"
         rebound_file.write_text(json.dumps(rebound_tamper), encoding="utf-8")
         self.assertFalse(fencelet.review_export(
@@ -609,6 +703,7 @@ class StateChecks(unittest.TestCase):
                 if method == "thread/start":
                     return {"thread": {"id": "fixture-thread", "cwd": str(test.store.get(task_id)["worktree"])}}
                 if method == "turn/start":
+                    self.prompt = params["input"][0]["text"]
                     self.emit({"method": "turn/started", "params": {"turn": {"id": "fixture-turn"}}})
                     if mode == "approval":
                         self.approval_handler(self, {"id": 7,
@@ -623,6 +718,21 @@ class StateChecks(unittest.TestCase):
                 sent.append(message)
 
             def receive(self, deadline):
+                if mode == "limit":
+                    self.emit({"method": "thread/tokenUsage/updated",
+                               "params": {"tokenUsage": {"total": {"totalTokens": 42}}}})
+                    return
+                if mode in ("scope", "missing", "running_scope"):
+                    if mode in ("scope", "running_scope"):
+                        test.assertIn("allowed.py", self.prompt)
+                        directory = Path(store.get(task_id)["worktree"])
+                        (directory / "outside.py").write_text("changed", encoding="utf-8")
+                        if mode == "running_scope":
+                            time.sleep(1.05)
+                            return
+                    self.emit({"method": "turn/completed", "params": {
+                        "turn": {"id": "fixture-turn", "status": "completed"}}})
+                    return
                 if mode == "approval":
                     if not sent:
                         approval = store.approvals(task_id)[0]
@@ -644,6 +754,77 @@ class StateChecks(unittest.TestCase):
         with patch.object(fencelet, "Client", FakeClient):
             exit_code = fencelet.run_worker(store, task_id)
         return store.get(task_id), sent, exit_code
+
+    def test_reported_token_limit_interrupts_and_blocks_resume(self):
+        self.write_policy(stop_at_reported_tokens=42)
+        self.store.update(self.task_id, timeout=10)
+        row, _, code = self.run_fake_turn("limit")
+        self.assertEqual((row["status"], code), ("failed", 1))
+        self.assertIn("reported_tokens", row["error"])
+        with self.assertRaisesRegex(RuntimeError, "token threshold"):
+            fencelet.launch(self.store, self.task_id)
+        events = [e for e in self.store.audit_entries() if e["type"] == "task.policy_stop"
+                  and e["data"]["task_id"] == self.task_id]
+        self.assertEqual([e["data"]["total"] for e in events], [42])
+
+    def test_missing_usage_cannot_pass_a_token_policy(self):
+        self.write_policy(stop_at_reported_tokens=100)
+        self.store.update(self.task_id, timeout=10)
+        row, _, code = self.run_fake_turn("missing")
+        self.assertEqual(code, 1)
+        self.assertIn("missing_token_usage", row["error"])
+        with self.assertRaisesRegex(RuntimeError, "usage unavailable"):
+            fencelet.launch(self.store, self.task_id)
+        report = fencelet.merge_check(self.store, [self.task_id], "HEAD", [sys.executable, "-V"])
+        self.assertEqual(report["policy_violations"], {self.task_id: ["missing_token_usage"]})
+        self.assertIsNone(report["validation"])
+
+    def test_running_scope_drift_requests_an_interrupt(self):
+        with self.store.connect() as connection:
+            connection.execute("INSERT INTO path_claims VALUES(?,?,?)", (self.task_id, "allowed.py", time.time()))
+        self.store.update(self.task_id, timeout=10)
+        row, _, code = self.run_fake_turn("running_scope")
+        self.assertEqual((row["status"], code), ("failed", 1))
+        self.assertIn("out_of_scope", row["error"])
+        self.assertTrue((Path(row["worktree"]) / "outside.py").exists())
+
+    def test_reviewed_policy_permits_an_accepted_delivery(self):
+        repository = self.output / "policy-project"
+        fencelet.git(self.repository, "clone", "-q", str(self.repository), str(repository))
+        fencelet.git(repository, "config", "user.name", "Fixture")
+        fencelet.git(repository, "config", "user.email", "fixture@localhost")
+        policy = {"version": 1, "stop_at_reported_tokens": 100, "claims_required": True,
+                  "validation": {"command": [sys.executable, "-B", "-c",
+                                             "from pathlib import Path; assert Path('new.txt').exists()"]}}
+        (repository / fencelet.POLICY_FILENAME).write_text(json.dumps(policy), encoding="utf-8")
+        fencelet.git(repository, "add", fencelet.POLICY_FILENAME)
+        fencelet.git(repository, "commit", "-m", "Reviewed policy")
+        store = fencelet.Store(repository)
+        store.initialize()
+        task = fencelet.create_task(store, SimpleNamespace(
+            task="write new file", codex=sys.executable, timeout=30, base="HEAD", claim=["new.txt"]))
+        self.addCleanup(fencelet.cleanup_task, store, task, True)
+        (Path(store.get(task)["worktree"]) / "new.txt").write_text("ok", encoding="utf-8")
+        store.update(task, status="completed", usage=json.dumps({"total": {"totalTokens": 50}}))
+        report = fencelet.merge_check(store, [task], "HEAD", policy_sha256=fencelet.load_policy(store)["sha256"])
+        self.assertEqual(report["outcome"], "passed", report)
+        store.update(task, usage=json.dumps({"total": {"totalTokens": 100}}))
+        with self.assertRaisesRegex(RuntimeError, "Reported usage"):
+            fencelet.decide_review(store, report["review_id"], "accept", "changed usage")
+        store.update(task, usage=json.dumps({"total": {"totalTokens": 50}}))
+        decision = fencelet.decide_review(store, report["review_id"], "accept", "reviewed fixture")
+        self.assertEqual(decision["decision"], "accept")
+        self.assertFalse((repository / "new.txt").exists())
+
+    def test_worker_checks_claims_even_on_immediate_completion(self):
+        with self.store.connect() as connection:
+            connection.execute("INSERT INTO path_claims VALUES(?,?,?)", (self.task_id, "allowed.py", time.time()))
+        self.store.update(self.task_id, timeout=10)
+        row, _, code = self.run_fake_turn("scope")
+        self.assertEqual(code, 1)
+        self.assertIn("outside.py", row["error"])
+        with self.assertRaisesRegex(RuntimeError, "out-of-scope"):
+            fencelet.launch(self.store, self.task_id)
 
     def test_approval_is_delivered_once_and_result_is_persisted(self):
         self.store.update(self.task_id, timeout=10)

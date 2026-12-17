@@ -26,37 +26,62 @@ TASK_NAMESPACE = "fencelet"
 LEGACY_NAMESPACE = "agenthub"
 GENESIS_HASH = "0" * 64
 POLICY_FILENAME = "fencelet.policy.json"
-SENSITIVE_ENV = re.compile(
-    r"(?i)(?:^|_)(?:api[_-]?key|access[_-]?token|refresh[_-]?token|auth(?:entication|orization)?|password|passwd|secret|private[_-]?key|signing[_-]?key|aws[_-]?secret|github[_-]?token)(?:$|_)")
+VALIDATION_ENV = frozenset("""
+    PATH PATHEXT SYSTEMROOT WINDIR COMSPEC TEMP TMP TMPDIR HOME USERPROFILE
+    HOMEDRIVE HOMEPATH LOCALAPPDATA APPDATA PROGRAMFILES PROGRAMFILES(X86)
+    PROGRAMDATA SYSTEMDRIVE LANG LC_ALL LC_CTYPE TZ CI
+""".split())
 
 
 def canonical_json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
+def policy_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise RuntimeError(f"Duplicate policy field: {key}")
+        result[key] = value
+    return result
+
+
 def load_policy(store):
     path = store.root / POLICY_FILENAME
-    if not path.is_file():
+    if path.is_symlink() or (path.exists() and not path.is_file()):
+        raise RuntimeError(f"{POLICY_FILENAME} must be a regular file")
+    if not path.exists():
         return None
-    raw = path.read_text(encoding="utf-8")
+    raw = path.read_bytes()
     try:
-        policy = json.loads(raw)
+        policy = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=policy_fields)
     except json.JSONDecodeError as error:
         raise RuntimeError(f"Invalid {POLICY_FILENAME}: {error}") from error
-    if not isinstance(policy, dict) or policy.get("version") != 1:
+    if not isinstance(policy, dict) or type(policy.get("version")) is not int or policy["version"] != 1:
         raise RuntimeError(f"{POLICY_FILENAME} must be a JSON object with version 1")
+    unknown = set(policy) - {"version", "claims_required", "validation", "stop_at_reported_tokens"}
+    if unknown:
+        raise RuntimeError(f"Unsupported policy fields: {sorted(unknown)}")
+    limit = policy.get("stop_at_reported_tokens")
+    if "stop_at_reported_tokens" in policy and (type(limit) is not int or limit <= 0):
+        raise RuntimeError("stop_at_reported_tokens must be a positive integer")
     validation = policy.get("validation")
-    if validation is not None:
+    if "validation" in policy:
         if not isinstance(validation, dict):
             raise RuntimeError(f"{POLICY_FILENAME}.validation must be an object")
+        unknown = set(validation) - {"command", "cwd", "timeout_seconds", "environment"}
+        if unknown:
+            raise RuntimeError(f"Unsupported validation fields: {sorted(unknown)}")
         command = validation.get("command")
-        if not isinstance(command, list) or not command or any(not isinstance(part, str) or not part for part in command):
+        if not isinstance(command, list) or not command or any(
+                not isinstance(part, str) or not part or "\0" in part for part in command):
             raise RuntimeError(f"{POLICY_FILENAME}.validation.command must be a non-empty string array")
         cwd = validation.get("cwd", ".")
-        if not isinstance(cwd, str) or not cwd or Path(cwd).is_absolute() or Path(cwd).drive:
+        if (not isinstance(cwd, str) or not cwd or "\0" in cwd or Path(cwd).anchor
+                or ".." in Path(cwd).parts):
             raise RuntimeError(f"{POLICY_FILENAME}.validation.cwd must be a relative directory")
         timeout = validation.get("timeout_seconds", 600)
-        if not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        if type(timeout) not in (int, float) or not 0 < timeout <= sys.maxsize:
             raise RuntimeError(f"{POLICY_FILENAME}.validation.timeout_seconds must be positive")
         environment = validation.get("environment", "sanitized")
         if environment not in ("sanitized", "inherited"):
@@ -64,7 +89,8 @@ def load_policy(store):
     claims_required = policy.get("claims_required", False)
     if not isinstance(claims_required, bool):
         raise RuntimeError(f"{POLICY_FILENAME}.claims_required must be boolean")
-    return {"path": str(path), "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+    return {"path": str(path), "sha256": hashlib.sha256(raw).hexdigest(),
+            "stop_at_reported_tokens": limit,
             "version": 1, "claims_required": claims_required,
             "validation": validation and {"command": list(validation["command"]),
                 "cwd": validation.get("cwd", "."), "timeout_seconds": validation.get("timeout_seconds", 600),
@@ -74,7 +100,7 @@ def load_policy(store):
 def validation_environment(mode="sanitized"):
     if mode == "inherited":
         return dict(os.environ), "inherited", None
-    environment = {name: value for name, value in os.environ.items() if not SENSITIVE_ENV.search(name)}
+    environment = {name: value for name, value in os.environ.items() if name.upper() in VALIDATION_ENV}
     removed = sorted(set(os.environ) - set(environment))
     environment["FENCELET_VALIDATION_ENV"] = "sanitized"
     removed_hash = hashlib.sha256(canonical_json(removed).encode("utf-8")).hexdigest()
@@ -84,7 +110,7 @@ def validation_environment(mode="sanitized"):
 def public_policy(policy):
     if policy is None:
         return None
-    return {key: value for key, value in policy.items() if key != "path"}
+    return {key: value for key, value in policy.items() if key not in ("path", "validation")}
 
 
 def append_audit(connection, event_type, data):
@@ -188,15 +214,18 @@ class Store:
             connection.execute("ALTER TABLE reviews ADD COLUMN report_hash TEXT")
         if "audit_seal_hash" not in review_columns:
             connection.execute("ALTER TABLE reviews ADD COLUMN audit_seal_hash TEXT")
-        for row in connection.execute("SELECT id,report FROM reviews WHERE report_hash IS NULL").fetchall():
+        for review_id, report in connection.execute("SELECT id,report FROM reviews WHERE report_hash IS NULL").fetchall():
             connection.execute("UPDATE reviews SET report_hash=? WHERE id=?",
-                               (hashlib.sha256(row["report"].encode("utf-8")).hexdigest(), row["id"]))
+                               (hashlib.sha256(report.encode("utf-8")).hexdigest(), review_id))
         connection.executescript("""
             CREATE TRIGGER IF NOT EXISTS reviews_report_no_update
             BEFORE UPDATE OF id,created,report,report_hash,audit_seal_hash ON reviews
             BEGIN SELECT RAISE(ABORT, 'sealed review reports are immutable'); END;
             CREATE TRIGGER IF NOT EXISTS reviews_no_delete
             BEFORE DELETE ON reviews BEGIN SELECT RAISE(ABORT, 'review reports are retained'); END;
+            CREATE TRIGGER IF NOT EXISTS reviews_decision_once
+            BEFORE UPDATE OF decision,decided,reason ON reviews WHEN OLD.decision IS NOT NULL
+            BEGIN SELECT RAISE(ABORT, 'review decision is final'); END;
         """)
 
     @contextlib.contextmanager
@@ -367,6 +396,7 @@ class Store:
         review_id = uuid.uuid4().hex[:12]
         report["review_id"] = review_id
         with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             event = append_audit(connection, "review.created", {
                 "review_id": review_id, "target": report["target"],
                 "candidate_tree": report["candidate_tree"], "outcome": report["outcome"],
@@ -391,6 +421,7 @@ def create_task(store, args):
     base = git(store.root, "rev-parse", "--verify", "--end-of-options", f"{args.base}^{{commit}}").stdout.strip()
     worktree = Path.home() / ".codex" / "worktrees" / f"{TASK_NAMESPACE}-{task_id}" / store.root.name
     claims = normalize_claims(store, getattr(args, "claim", None) or [])
+    require_claims(load_policy(store), claims)
     with store.connect() as connection:
         connection.execute("BEGIN IMMEDIATE")
         for path in claims:
@@ -494,6 +525,44 @@ def prepare_node_modules(store, row):
     return {"path": str(destination), "source": str(source), "shared": True}
 
 
+def require_claims(policy, claims):
+    if policy and policy["claims_required"] and not claims:
+        raise RuntimeError("Repository policy requires at least one --claim before launch")
+
+
+def unclaimed(files, claims):
+    allowed = {claim_key(path) for path in claims}
+    return sorted({name for name in files if name and allowed and claim_key(name) not in allowed})
+
+
+def scope_changes(row, claims):
+    if not claims:
+        return []
+    tracked = git(row["worktree"], "diff", "--no-renames", "--name-only", "-z", row["base"], "--").stdout
+    new = git(row["worktree"], "ls-files", "-z", "--others", "--exclude-standard").stdout
+    return unclaimed(tracked.split("\0") + new.split("\0"), claims)
+
+
+def reported_total(usage):
+    total = usage.get("total") if isinstance(usage, dict) else None
+    value = total.get("totalTokens") if isinstance(total, dict) else None
+    return value if type(value) is int and value >= 0 else None
+
+
+def worker_limits(store, row):
+    policy = load_policy(store) or {}
+    claims = store.claims(row["id"])
+    require_claims(policy, claims)
+    if scope_changes(row, claims):
+        raise RuntimeError("Correct out-of-scope changes before resuming")
+    limit = policy.get("stop_at_reported_tokens")
+    if limit and (row["usage"] or row["thread_id"]):
+        total = reported_total(json.loads(row["usage"] or "null"))
+        if total is None or total >= limit:
+            raise RuntimeError("Reported token threshold reached or usage unavailable. Review policy before resuming.")
+    return claims, limit
+
+
 def launch(store, task_id):
     store.reconcile()
     with store.task_locks([task_id]), store.connect() as connection:
@@ -509,6 +578,7 @@ def launch(store, task_id):
         branch = git(row["worktree"], "symbolic-ref", "--short", "HEAD").stdout.strip()
         if not Path(worktree_root).samefile(row["worktree"]) or branch != row["branch"]:
             raise RuntimeError("Task worktree registration or branch changed; inspect before resuming")
+        worker_limits(store, row)
         dependency = prepare_node_modules(store, row)
         connection.execute("""UPDATE tasks SET status='starting', started=?, finished=NULL,
             worker_pid=NULL, worker_token=NULL, stop_requested=0, error=NULL, exit_code=NULL,
@@ -526,6 +596,7 @@ def launch(store, task_id):
                            (worker.pid, process_token(worker.pid), task_id))
         append_audit(connection, "task.started", {"task_id": task_id, "worker_pid": worker.pid})
     result = public_task(store.get(task_id))
+    result["claimed_paths"] = store.claims(task_id)
     result["dependency"] = dependency
     return result
 
@@ -537,6 +608,8 @@ def public_task(row):
     result["usage"] = json.loads(row["usage"]) if row["usage"] else None
     result["thread_path"] = row["thread_path"]
     result["shared_node_modules"] = row["shared_node_modules"]
+    if "claimed_paths" in row:
+        result["claimed_paths"] = row["claimed_paths"]
     return result
 
 
@@ -576,12 +649,20 @@ def run_worker(store, task_id):
     client = None
     result_status, exit_code, error_text = "failed", 1, None
     pending = {}
+    violation = None
+    usage_received = False
 
     def on_event(message):
+        nonlocal violation, usage_received
         params = message.get("params", {})
         method = message.get("method")
         if method == "thread/tokenUsage/updated":
-            store.update(task_id, usage=json.dumps(params["tokenUsage"]))
+            usage = params.get("tokenUsage") or {}
+            total = reported_total(usage)
+            usage_received = total is not None
+            store.update(task_id, usage=json.dumps(usage))
+            if limit and (not usage_received or total >= limit):
+                violation = {"cause": "reported_tokens", "limit": limit, "total": total}
         if method == "item/completed" and params.get("item", {}).get("type") == "agentMessage":
             item = params["item"]
             if item.get("phase") == "final_answer":
@@ -602,6 +683,7 @@ def run_worker(store, task_id):
         store.update(task_id, status="waiting_approval")
 
     try:
+        claims, limit = worker_limits(store, row)
         client = Client(row["codex"], row["worktree"], output, on_event, on_approval)
         store.update(task_id, server_pid=client.process.pid, server_token=process_token(client.process.pid))
         if row["thread_id"]:
@@ -618,7 +700,15 @@ def run_worker(store, task_id):
         if not Path(thread["thread"]["cwd"]).samefile(row["worktree"]):
             raise RuntimeError("Session working directory does not match this task")
         store.update(task_id, thread_id=thread_id, thread_path=thread["thread"].get("path"))
-        turn = client.call("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": ("Continue the task after interruption. Inspect current files before making further changes. Original task: " if row["thread_id"] else "") + row["prompt"]}]})
+        if violation:
+            raise RuntimeError("Reported usage prevents starting another turn")
+        usage_received = False
+        prompt = row["prompt"]
+        if row["thread_id"]:
+            prompt = "Continue the interrupted task. Inspect current files first. Original task: " + prompt
+        if claims:
+            prompt += "\nOnly edit these repository-relative files: " + canonical_json(claims)
+        turn = client.call("turn/start", {"threadId": thread_id, "input": [{"type": "text", "text": prompt}]})
         turn_id = turn["turn"]["id"]
         store.update(task_id, turn_id=turn_id)
         deadline = time.monotonic() + row["timeout"]
@@ -627,6 +717,7 @@ def run_worker(store, task_id):
         started = False
         completed = None
         cursor = 0
+        next_scan = time.monotonic() + 1
         while completed is None:
             for message in client.observed[cursor:]:
                 params = message.get("params", {})
@@ -635,20 +726,34 @@ def run_worker(store, task_id):
                 if message.get("method") == "turn/completed" and params.get("turn", {}).get("id") == turn_id:
                     completed = params["turn"]
             cursor = len(client.observed)
+            if claims and not violation and (completed or time.monotonic() >= next_scan):
+                unexpected = scope_changes(row, claims)
+                next_scan = time.monotonic() + 1
+                if unexpected:
+                    violation = {"cause": "out_of_scope", "paths": unexpected}
+            if completed and limit and not usage_received and not violation and completed["status"] == "completed":
+                violation = {"cause": "missing_token_usage", "limit": limit}
+                store.update(task_id, usage=None)
+            if violation and interrupt_at is None:
+                interrupted_for = "failed"
+                error_text = "Policy stopped task: " + canonical_json(violation)
+                with store.connect() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    append_audit(connection, "task.policy_stop", {"task_id": task_id, **violation})
             if completed:
                 break
             with store.connect() as connection:
                 decisions = connection.execute("SELECT * FROM approvals WHERE task_id=? AND decision IS NOT NULL AND delivered=0", (task_id,)).fetchall()
                 stop_requested = connection.execute("SELECT stop_requested FROM tasks WHERE id=?", (task_id,)).fetchone()[0]
-            for decision in decisions:
+            for decision in (decisions if not (stop_requested or violation or interrupt_at) else []):
                 if decision["id"] in pending:
                     client.send({"id": pending.pop(decision["id"]), "result": {"decision": decision["decision"]}})
                     with store.connect() as connection:
                         connection.execute("UPDATE approvals SET delivered=1 WHERE id=?", (decision["id"],))
             if not pending and store.get(task_id)["status"] == "waiting_approval":
                 store.update(task_id, status="running")
-            if interrupt_at is None and (stop_requested or time.monotonic() >= deadline):
-                interrupted_for = "cancelled" if stop_requested else "timed_out"
+            if interrupt_at is None and (violation or stop_requested or time.monotonic() >= deadline):
+                interrupted_for = interrupted_for or ("cancelled" if stop_requested else "timed_out")
                 interrupt_at = time.monotonic()
                 if started:
                     try:
@@ -730,13 +835,33 @@ def show_task(store, task_id, include_diff=False):
     return result
 
 
-def merge_check(store, task_ids, target, test_command=None, test_timeout=600, test_cwd=".", validation_policy=None):
+def merge_check(store, task_ids, target, test_command=None, test_timeout=None, test_cwd=None, policy_sha256=None):
     if not task_ids:
         raise RuntimeError("Provide at least one task for a merge check")
     if len(set(task_ids)) != len(task_ids):
         raise RuntimeError("Each task may appear only once in a merge check")
+    policy = load_policy(store)
+    if policy_sha256 is not None and (not policy or policy_sha256 != policy["sha256"]):
+        raise RuntimeError("Trusted policy digest does not match fencelet.policy.json")
+    configured = policy and policy["validation"]
+    if configured:
+        for supplied, key in ((test_command, "command"), (test_cwd, "cwd"), (test_timeout, "timeout_seconds")):
+            if supplied is not None and supplied != configured[key]:
+                raise RuntimeError(f"Validation {key} does not match fencelet.policy.json")
+        # A plain rehearsal must never execute commands from a newly cloned repository.
+        if test_command is not None and policy_sha256 is None and configured["environment"] == "inherited":
+            raise RuntimeError("Inherited environment requires a reviewed --policy-sha256")
+        if policy_sha256 is not None:
+            test_command = configured["command"]
+        test_cwd, test_timeout = configured["cwd"], configured["timeout_seconds"]
+    if test_timeout is None:
+        test_timeout = 600
+    if not math.isfinite(test_timeout) or test_timeout <= 0:
+        raise RuntimeError("Test timeout must be finite and positive")
+    if test_command is not None and not test_command:
+        raise RuntimeError("Provide a command after --test")
     with store.review(task_ids) as rows:
-        return merge_snapshots(store, task_ids, rows, target, test_command, test_timeout, test_cwd, validation_policy)
+        return merge_snapshots(store, task_ids, rows, target, test_command, test_timeout, test_cwd or ".", policy)
 
 
 def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeout=600, test_cwd=".", validation_policy=None):
@@ -748,10 +873,11 @@ def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeo
         task_id = row["id"]
         commit, files = snapshot(store, row)
         claims = store.claims(task_id)
-        unexpected = [name for name in files if claims and name not in claims]
+        unexpected = unclaimed(files, claims)
         if unexpected:
             out_of_scope[task_id] = unexpected
         entries.append({"task": task_id, "status": row["status"], "snapshot": commit,
+                        "reported_tokens": reported_total(json.loads(row["usage"] or "null")),
                         "files": files, "claimed_paths": claims})
         for name in files:
             owners[name].append(task_id)
@@ -772,11 +898,22 @@ def merge_snapshots(store, task_ids, rows, target, test_command=None, test_timeo
               "source_has_uncommitted_changes": bool(git(store.root, "status", "--porcelain").stdout),
               "tasks": entries, "modified_file_overlap": {name: ids for name, ids in owners.items() if len(ids) > 1},
               "merge_order": task_ids, "checks": checks, "clean": clean, "validation": None,
-              "out_of_scope": out_of_scope, "policy": validation_policy}
+              "out_of_scope": out_of_scope, "policy": public_policy(validation_policy)}
     # The tree identifies the checked content independently of snapshot timestamps.
     result["candidate_tree"] = tree if clean else None
-    policy_violation = bool(validation_policy and validation_policy.get("claims_required")
-                            and any(not entry["claimed_paths"] for entry in entries))
+    policy = validation_policy or {}
+    limit = policy.get("stop_at_reported_tokens")
+    violations = {}
+    for entry in entries:
+        causes = []
+        if policy.get("claims_required") and not entry["claimed_paths"]:
+            causes.append("missing_claims")
+        if limit and (entry["reported_tokens"] is None or entry["reported_tokens"] >= limit):
+            causes.append("missing_token_usage" if entry["reported_tokens"] is None else "reported_tokens")
+        if causes:
+            violations[entry["task"]] = causes
+    result["policy_violations"] = violations
+    policy_violation = bool(violations)
     result["policy_violation"] = policy_violation
     result["outcome"] = ("conflict" if not clean else "policy_violation" if policy_violation
                           else "out_of_scope" if out_of_scope else "merge_only")
@@ -803,6 +940,16 @@ def current_worktree_tree(store, worktree):
 
 
 def decide_review(store, review_id, decision, reason):
+    with store.connect() as connection:
+        row = connection.execute("SELECT report FROM reviews WHERE id=?", (review_id,)).fetchone()
+    if not row:
+        raise RuntimeError(f"Unknown review {review_id}")
+    report = json.loads(row["report"])
+    with store.task_locks(report.get("merge_order", [])):
+        return record_decision(store, review_id, decision, reason)
+
+
+def record_decision(store, review_id, decision, reason):
     if decision not in ("accept", "decline"):
         raise RuntimeError("Decision must be accept or decline")
     if not reason.strip():
@@ -815,10 +962,10 @@ def decide_review(store, review_id, decision, reason):
         if row["decision"]:
             raise RuntimeError(f"Review already decided as {row['decision']}")
         report = json.loads(row["report"])
+        seal = verify_review_seal(connection, row)
+        if not seal["valid"]:
+            raise RuntimeError(f"Review report is not verifiably sealed: {seal['error']}")
         if decision == "accept":
-            seal = verify_review_seal(connection, row)
-            if not seal["valid"]:
-                raise RuntimeError(f"Review report is not verifiably sealed: {seal['error']}")
             current_policy = public_policy(load_policy(store))
             if current_policy != report.get("policy"):
                 raise RuntimeError("Repository policy changed after this review. Run check again.")
@@ -832,13 +979,21 @@ def decide_review(store, review_id, decision, reason):
             if current_target != report["target"]:
                 raise RuntimeError("The target moved after this review. Run check again.")
             for task in report["tasks"]:
-                live = connection.execute("SELECT status,worktree FROM tasks WHERE id=?",
+                live = connection.execute("SELECT status,worktree,branch,usage FROM tasks WHERE id=?",
                                           (task["task"],)).fetchone()
                 if not live or live["status"] != "completed":
                     raise RuntimeError(f"Task {task['task']} is not completed")
+                if current_policy and current_policy.get("stop_at_reported_tokens"):
+                    total = reported_total(json.loads(live["usage"] or "null"))
+                    if total is None or total != task.get("reported_tokens") or total >= current_policy["stop_at_reported_tokens"]:
+                        raise RuntimeError("Reported usage is missing, changed or over threshold. Run check again.")
                 worktree = Path(live["worktree"])
                 expected_tree = git(store.root, "rev-parse", f"{task['snapshot']}^{{tree}}").stdout.strip()
-                if not worktree.is_dir() or current_worktree_tree(store, worktree) != expected_tree:
+                if (not worktree.is_dir()
+                        or git(worktree, "symbolic-ref", "--short", "HEAD").stdout.strip() != live["branch"]
+                        or not Path(git(worktree, "rev-parse", "--path-format=absolute",
+                                        "--git-common-dir").stdout.strip()).samefile(store.common)
+                        or current_worktree_tree(store, worktree) != expected_tree):
                     raise RuntimeError(f"Task {task['task']} changed after this review. Run check again.")
         connection.execute("UPDATE reviews SET decision=?,decided=?,reason=? WHERE id=?",
                            (decision, time.time(), reason.strip(), review_id))
@@ -857,14 +1012,24 @@ def verify_review_seal(connection, row):
         return {"valid": False, "error": "Stored report hash does not match"}
     if not row["audit_seal_hash"]:
         return {"valid": False, "error": "Review has no audit seal"}
-    audit = verify_audit_entries([
+    entries = [
         {"seq": event["seq"], "timestamp": event["timestamp"], "type": event["type"],
          "data": json.loads(event["data"]), "previous_hash": event["previous_hash"],
          "hash": event["hash"]}
         for event in connection.execute("SELECT * FROM audit_events ORDER BY seq")
-    ])
+    ]
+    audit = verify_audit_entries(entries)
     if not audit["valid"]:
         return {"valid": False, "error": f"Audit chain is invalid: {audit['error']}"}
+    decisions = [e["data"] for e in entries if e["type"] == "review.decided"
+                 and e["data"].get("review_id") == row["id"]]
+    expected = []
+    if row["decision"]:
+        expected.append({"review_id": row["id"], "decision": row["decision"],
+                         "candidate_tree": json.loads(serialized)["candidate_tree"],
+                         "reason_hash": hashlib.sha256((row["reason"] or "").encode("utf-8")).hexdigest()})
+    if decisions != expected:
+        return {"valid": False, "error": "Decision does not match the audit ledger"}
     events = connection.execute("SELECT * FROM audit_events WHERE hash IN (?,?)",
                                 (row["audit_seal_hash"], json.loads(serialized).get("audit_head"))).fetchall()
     by_hash = {event["hash"]: event for event in events}
@@ -896,7 +1061,7 @@ def review_creation_matches(report, event_data, review_id):
                    for task in report["tasks"])):
         return False
     expected_tasks = [{"id": task["task"], "snapshot": task["snapshot"]} for task in report["tasks"]]
-    return (event_data.get("review_id") == review_id
+    return (report.get("review_id") == review_id and event_data.get("review_id") == review_id
             and event_data.get("target") == report.get("target")
             and event_data.get("candidate_tree") == report.get("candidate_tree")
             and event_data.get("outcome") == report.get("outcome")
@@ -911,7 +1076,9 @@ def verify_audit_entries(entries, expected_head=None):
     if [entry.get("seq") for entry in entries] != list(range(1, len(entries) + 1)):
         return {"valid": False, "error": "Audit sequence has a gap or duplicate", "entries": len(entries)}
     for entry in entries:
-        if (not isinstance(entry.get("timestamp"), (int, float))
+        if (set(entry) != {"seq", "timestamp", "type", "data", "previous_hash", "hash"}
+                or type(entry["seq"]) is not int or type(entry["timestamp"]) not in (int, float)
+                or not 0 <= entry["timestamp"] <= sys.maxsize
                 or not isinstance(entry.get("type"), str)
                 or not isinstance(entry.get("data"), dict)
                 or not isinstance(entry.get("previous_hash"), str)
@@ -932,10 +1099,12 @@ def verify_audit_entries(entries, expected_head=None):
     return {"valid": True, "entries": len(entries), "head": previous}
 
 
-def audit_command(store, action, output=None, input_path=None, anchor=None):
+def audit_command(store, action, output=None, input_path=None, anchor=None, signature=None):
     if action == "export":
         entries = store.audit_entries()
         result = verify_audit_entries(entries)
+        if not result["valid"]:
+            return result
         envelope = {"type": "fencelet_audit_export", "schema": 1, "count": len(entries),
                     "head": result["head"]}
         contents = "\n".join([canonical_json(envelope), *(canonical_json(entry) for entry in entries)]) + "\n"
@@ -944,18 +1113,48 @@ def audit_command(store, action, output=None, input_path=None, anchor=None):
             return {"exported": str(Path(output).resolve()), **result}
         return {"export": contents, **result}
     if input_path:
-        lines = Path(input_path).read_text(encoding="utf-8").splitlines()
-        if not lines:
-            raise RuntimeError("Audit export is empty")
-        envelope = json.loads(lines[0])
-        if (not isinstance(envelope, dict) or envelope.get("type") != "fencelet_audit_export"
-                or envelope.get("schema") != 1):
-            raise RuntimeError("Unsupported audit export format")
-        entries = [json.loads(line) for line in lines[1:] if line.strip()]
-        if envelope.get("count") != len(entries):
-            return {"valid": False, "error": "Export entry count does not match header", "entries": len(entries)}
-        return verify_audit_entries(entries, anchor or envelope.get("head"))
+        return read_ledger(input_path, anchor, signature)[0]
+    if signature:
+        raise RuntimeError("Signature verification requires --input")
     return verify_audit_entries(store.audit_entries(), anchor)
+
+
+def signature_options(args):
+    values = tuple(getattr(args, name, None) for name in ("signature", "allowed_signers", "signer"))
+    if all(value is None for value in values):
+        return None
+    if not all(values):
+        raise RuntimeError("Provide --signature, --allowed-signers and --signer together")
+    return values
+
+
+def read_ledger(path, anchor=None, signature=None):
+    raw = Path(path).read_bytes()
+    if signature:
+        detached, allowed, signer = signature
+        # Verify the same immutable bytes we parse. Private keys stay with the external signer.
+        verified = subprocess.run(
+            ["ssh-keygen", "-Y", "verify", "-f", str(Path(allowed).resolve()), "-I", signer,
+             "-n", "fencelet-audit", "-s", str(Path(detached).resolve())],
+            input=raw, capture_output=True, timeout=30)
+        if verified.returncode:
+            return {"valid": False, "error": "Audit signature verification failed"}, []
+    lines = raw.decode("utf-8").splitlines()
+    if not lines:
+        raise RuntimeError("Audit export is empty")
+    header = json.loads(lines[0])
+    if (not isinstance(header, dict) or header.get("type") != "fencelet_audit_export"
+            or header.get("schema") != 1 or not isinstance(header.get("head"), str)):
+        raise RuntimeError("Unsupported audit export format")
+    events = [json.loads(line) for line in lines[1:] if line.strip()]
+    if type(header.get("count")) is not int or header["count"] != len(events):
+        return {"valid": False, "error": "Export entry count does not match header"}, []
+    if anchor is not None and anchor != header["head"]:
+        return {"valid": False, "error": "Trusted anchor does not match the export head"}, []
+    result = verify_audit_entries(events, header["head"])
+    if signature and result["valid"]:
+        result["verified_signer"] = signature[2]
+    return result, events
 
 
 SECRET_VALUE = re.compile(
@@ -971,59 +1170,101 @@ def redact_text(value):
     return USER_PATH.sub("[LOCAL_USER_PATH]", value)
 
 
+def redact_command(command):
+    parts = []
+    hide_next = False
+    for part in command:
+        parts.append("[REDACTED]" if hide_next else redact_text(str(part)))
+        hide_next = bool(re.fullmatch(
+            r"(?i)--(?:api[_-]?key|(?:access[_-]?|refresh[_-]?)?token|password|secret|authorization)", part))
+    return parts
+
+
 def redact_review(report):
     safe = json.loads(canonical_json(report))
     validation = safe.get("validation")
     if validation:
-        validation["command"] = [redact_text(str(part)) for part in validation.get("command", [])]
+        validation["command"] = redact_command(validation.get("command", []))
+        if "candidate_modified" in validation and validation.get("shared_node_modules"):
+            validation["shared_node_modules"] = {"shared": validation["shared_node_modules"]["shared"]}
         validation["output"] = redact_text(validation.get("output", ""))
+    policy_check = (safe.get("policy") or {}).get("validation")
+    if policy_check:
+        policy_check["command"] = redact_command(policy_check["command"])
     return safe
 
 
-def review_export(store, review_id, output=None, input_path=None, audit_path=None):
+def matches_ledger(payload, events):
+    report = payload["report"]
+    review_id = payload["review_id"]
+    by_hash = {event["hash"]: event for event in events}
+    created = by_hash.get(report.get("audit_head"))
+    sealed = by_hash.get(payload.get("audit_seal_hash"))
+    decisions = [event for event in events if event["type"] == "review.decided"
+                 and event["data"].get("review_id") == review_id]
+    decision = payload["decision"]
+    if decision is None:
+        if decisions:
+            return False
+    elif (len(decisions) != 1 or decisions[0]["data"].get("decision") != decision
+          or decisions[0]["data"].get("candidate_tree") != report.get("candidate_tree")
+          or not sealed or decisions[0]["seq"] <= sealed["seq"]):
+        return False
+    return bool(created and created["type"] == "review.created"
+                and review_creation_matches(report, created["data"], review_id)
+                and sealed and sealed["type"] == "review.report_sealed"
+                and sealed["previous_hash"] == created["hash"]
+                and sealed["data"].get("review_id") == review_id
+                and sealed["data"].get("report_hash") == payload.get("report_sha256")
+                and sealed["data"].get("export_hash") == payload["sha256"]
+                and sealed["data"].get("created_event_hash") == created["hash"])
+
+
+def export_digest(payload):
+    body = {key: value for key, value in payload.items() if key != "export_sha256"}
+    return hashlib.sha256(canonical_json(body).encode("utf-8")).hexdigest()
+
+
+def review_export(store, review_id, output=None, input_path=None, audit_path=None, anchor=None, signature=None):
     if input_path:
+        if (anchor is not None or signature) and not audit_path:
+            raise RuntimeError("--anchor or signature verification requires --audit")
         payload = json.loads(Path(input_path).read_text(encoding="utf-8"))
         if (not isinstance(payload, dict) or payload.get("type") != "fencelet_review_export"
-                or payload.get("schema") != 1 or not isinstance(payload.get("report"), dict)
-                or not isinstance(payload.get("sha256"), str)):
+                or payload.get("schema") not in (1, 2) or not isinstance(payload.get("report"), dict)):
             raise RuntimeError("Unsupported review export format")
-        digest = hashlib.sha256(canonical_json(payload.get("report")).encode("utf-8")).hexdigest()
-        valid = digest == payload.get("sha256")
+        report = payload["report"]
+        digest = hashlib.sha256(canonical_json(report).encode("utf-8")).hexdigest()
+        valid = (payload.get("sha256") == digest and payload.get("sealed") is True
+                 and isinstance(payload.get("review_id"), str) and payload["review_id"] == report.get("review_id")
+                 and "decision" in payload and payload["decision"] in (None, "accept", "decline")
+                 and isinstance(report.get("audit_head"), str) and isinstance(payload.get("audit_seal_hash"), str)
+                 and isinstance(payload.get("report_sha256"), str))
+        if payload["schema"] == 2:
+            valid = valid and payload.get("export_sha256") == export_digest(payload)
+        elif not audit_path:
+            raise RuntimeError("Legacy review exports require --audit to verify decision metadata")
         if audit_path and valid:
-            lines = Path(audit_path).read_text(encoding="utf-8").splitlines()
-            if not lines:
-                raise RuntimeError("Audit export is empty")
-            envelope = json.loads(lines[0])
-            events = [json.loads(line) for line in lines[1:] if line.strip()]
-            if not isinstance(envelope, dict) or envelope.get("type") != "fencelet_audit_export":
-                raise RuntimeError("Unsupported audit export format")
-            ledger = verify_audit_entries(events, envelope.get("head"))
-            by_hash = {event["hash"]: event for event in events}
-            created = by_hash.get(payload.get("report", {}).get("audit_head"))
-            sealed = by_hash.get(payload.get("audit_seal_hash"))
-            exported_report = payload.get("report", {})
-            valid = bool(envelope.get("count") == len(events) and ledger["valid"]
-                         and created and created["type"] == "review.created"
-                         and review_creation_matches(exported_report, created["data"], payload.get("review_id"))
-                         and sealed and sealed["type"] == "review.report_sealed"
-                         and sealed["data"].get("review_id") == payload.get("review_id")
-                         and sealed["data"].get("report_hash") == payload.get("report_sha256")
-                         and sealed["data"].get("export_hash") == digest
-                         and sealed["data"].get("created_event_hash") == created["hash"])
+            ledger, events = read_ledger(audit_path, anchor, signature)
+            valid = ledger["valid"] and matches_ledger(payload, events)
         return {"valid": valid, "review_id": payload.get("review_id"),
-                "candidate_tree": payload.get("report", {}).get("candidate_tree")}
+                "verification": "signed" if signature else "anchored" if anchor is not None else "ledger" if audit_path else "checksum",
+                "candidate_tree": report.get("candidate_tree")}
     with store.connect() as connection:
         row = connection.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
     if not row:
         raise RuntimeError(f"Unknown review {review_id}")
     with store.connect() as connection:
         seal_status = verify_review_seal(connection, row)
+    if not seal_status["valid"]:
+        raise RuntimeError(f"Cannot export an unverified review: {seal_status['error']}")
     safe_report = redact_review(json.loads(row["report"]))
-    payload = {"type": "fencelet_review_export", "schema": 1, "review_id": review_id,
+    payload = {"type": "fencelet_review_export", "schema": 2, "review_id": review_id,
                "decision": row["decision"], "report": safe_report,
                "report_sha256": row["report_hash"], "audit_seal_hash": row["audit_seal_hash"],
                "sealed": seal_status["valid"],
                "sha256": hashlib.sha256(canonical_json(safe_report).encode("utf-8")).hexdigest()}
+    payload["export_sha256"] = export_digest(payload)
     contents = canonical_json(payload) + "\n"
     if output:
         Path(output).write_text(contents, encoding="utf-8")
@@ -1049,32 +1290,28 @@ def validate_merge_candidate(store, candidate, task_row, command, timeout, relat
             started = time.monotonic()
             flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
             environment, environment_policy, removed_environment_hash = validation_environment(environment_mode)
-            process = subprocess.Popen(command, cwd=working_directory, stdout=subprocess.PIPE,
+            process = subprocess.Popen(command, cwd=working_directory, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                                        errors="replace", creationflags=flags,
                                        start_new_session=os.name != "nt", env=environment)
+            timed_out = False
             try:
                 output, _ = process.communicate(timeout=timeout)
-                mutation = bool(git(checkout, "status", "--porcelain", "--untracked-files=all").stdout)
-                passed = process.returncode == 0 and not mutation
-                if mutation:
-                    output = (output + "\nFencelet rejected validation because the candidate checkout was modified.\n").strip()
-                return {"command": command, "cwd": relative_cwd, "passed": passed,
-                        "exit_code": process.returncode, "timed_out": False,
-                        "elapsed_seconds": round(time.monotonic() - started, 1),
-                        "shared_node_modules": dependency,
-                        "environment": environment_policy,
-                        "removed_environment_hash": removed_environment_hash,
-                        "candidate_modified": mutation, "output": output[-12000:]}
             except subprocess.TimeoutExpired:
+                timed_out = True
                 terminate_tree(process.pid)
                 output, _ = process.communicate()
-                return {"command": command, "cwd": relative_cwd, "passed": False, "exit_code": None,
-                        "timed_out": True, "elapsed_seconds": round(time.monotonic() - started, 1),
-                        "shared_node_modules": dependency, "environment": environment_policy,
-                        "removed_environment_hash": removed_environment_hash,
-                        "candidate_modified": bool(git(checkout, "status", "--porcelain", "--untracked-files=all").stdout),
-                        "output": output[-12000:]}
+            mutation = (git(checkout, "rev-parse", "HEAD").stdout.strip() != candidate
+                        or bool(git(checkout, "status", "--porcelain", "--untracked-files=all").stdout))
+            if mutation:
+                output += "\nFencelet rejected validation because the candidate checkout was modified.\n"
+            return {"command": command, "cwd": relative_cwd, "timeout_seconds": timeout,
+                    "passed": not timed_out and not mutation and process.returncode == 0,
+                    "exit_code": None if timed_out else process.returncode, "timed_out": timed_out,
+                    "elapsed_seconds": round(time.monotonic() - started, 1),
+                    "shared_node_modules": dependency, "environment": environment_policy,
+                    "removed_environment_hash": removed_environment_hash,
+                    "candidate_modified": mutation, "output": output[-12000:]}
         finally:
             if checkout.resolve().parent != directory:
                 raise RuntimeError("Temporary validation checkout path changed")
@@ -1204,9 +1441,10 @@ def main():
     check = commands.add_parser("check")
     check.add_argument("task_ids", nargs="+")
     check.add_argument("--target", default="HEAD")
-    check.add_argument("--test-cwd", default=".")
+    check.add_argument("--test-cwd")
+    check.add_argument("--policy-sha256", help="Run the configured check after verifying this trusted digest")
     check.add_argument("--test", nargs=argparse.REMAINDER, metavar="COMMAND")
-    check.add_argument("--test-timeout", type=float, default=600)
+    check.add_argument("--test-timeout", type=float)
     policy_command = commands.add_parser("policy")
     policy_actions = policy_command.add_subparsers(dest="policy_action", required=True)
     policy_actions.add_parser("show")
@@ -1220,6 +1458,7 @@ def main():
     review_verify = review_actions.add_parser("verify")
     review_verify.add_argument("--input", required=True)
     review_verify.add_argument("--audit")
+    review_verify.add_argument("--anchor")
     decision = commands.add_parser("decide")
     decision.add_argument("review_id")
     decision.add_argument("--decision", choices=("accept", "decline"), required=True)
@@ -1231,6 +1470,10 @@ def main():
     audit_verify = audit_actions.add_parser("verify")
     audit_verify.add_argument("--input")
     audit_verify.add_argument("--anchor")
+    for verifier in (audit_verify, review_verify):
+        verifier.add_argument("--signature")
+        verifier.add_argument("--allowed-signers")
+        verifier.add_argument("--signer")
     for name in ("resume", "stop", "_worker"):
         commands.add_parser(name).add_argument("task_id")
     approve = commands.add_parser("approve")
@@ -1241,7 +1484,9 @@ def main():
     cleanup.add_argument("--discard", action="store_true")
     args = parser.parse_args()
     try:
-        store = Store(args.repo)
+        offline = ((args.command == "review" and args.review_action == "verify") or
+                   (args.command == "audit" and args.audit_action == "verify" and args.input))
+        store = None if offline else Store(args.repo)
         if args.command == "_worker":
             return run_worker(store, args.task_id)
         exit_code = 0
@@ -1291,27 +1536,8 @@ def main():
             result = policy
         elif args.command == "check":
             store.reconcile()
-            policy = load_policy(store)
-            configured = policy and policy.get("validation")
-            if configured:
-                if args.test is not None and args.test != configured["command"]:
-                    raise RuntimeError("The command supplied to --test does not match fencelet.policy.json")
-                if args.test is None:
-                    args.test = configured["command"]
-                if args.test_cwd != "." and args.test_cwd != configured["cwd"]:
-                    raise RuntimeError("--test-cwd does not match fencelet.policy.json")
-                if args.test_cwd == ".":
-                    args.test_cwd = configured["cwd"]
-                if args.test_timeout != 600 and args.test_timeout != configured["timeout_seconds"]:
-                    raise RuntimeError("--test-timeout does not match fencelet.policy.json")
-                if args.test_timeout == 600:
-                    args.test_timeout = configured["timeout_seconds"]
-            if not math.isfinite(args.test_timeout) or args.test_timeout <= 0:
-                raise RuntimeError("Test timeout must be finite and positive")
-            if args.test is not None and not args.test:
-                raise RuntimeError("Provide a command after --test")
             result = merge_check(store, args.task_ids, args.target, args.test,
-                                 args.test_timeout, args.test_cwd, public_policy(policy))
+                                 args.test_timeout, args.test_cwd, args.policy_sha256)
             exit_code = 0 if result["outcome"] in ("merge_only", "passed") else 1
         elif args.command == "stop":
             result = stop_task(store, args.task_id)
@@ -1334,7 +1560,8 @@ def main():
             if args.review_action in ("export", "verify"):
                 result = review_export(store, getattr(args, "review_id", None),
                                        getattr(args, "output", None), getattr(args, "input", None),
-                                       getattr(args, "audit", None))
+                                       getattr(args, "audit", None), getattr(args, "anchor", None),
+                                       signature_options(args))
                 if result.get("valid") is False:
                     exit_code = 1
                 print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1353,12 +1580,13 @@ def main():
             result = decide_review(store, args.review_id, args.decision, args.reason)
         elif args.command == "audit":
             result = audit_command(store, args.audit_action, getattr(args, "output", None),
-                                   getattr(args, "input", None), getattr(args, "anchor", None))
+                                   getattr(args, "input", None), getattr(args, "anchor", None),
+                                   signature_options(args))
             if result.get("valid") is False:
                 exit_code = 1
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return exit_code
-    except (RuntimeError, OSError, sqlite3.Error, ValueError) as error:
+    except (RuntimeError, OSError, sqlite3.Error, ValueError, subprocess.TimeoutExpired) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1
 

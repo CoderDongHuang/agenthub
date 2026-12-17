@@ -142,3 +142,16 @@ python fencelet.py --repo $repo check 097ce1481883 49808459a741 --test-cwd backe
 使用新入口和 Python 3.12.14 对以上四组命令分别复验，均返回 `outcome=passed`、`source_has_uncommitted_changes=false`。四次 `candidate_tree` 都是 `58e5c12a6ad0f973013093166bc83a9f5367b5b4`。后端使用项目的 Python 3.12 环境，前端运行 `npm test` 和 `npm run build`。复验后主目录仍在 `988ee6d` 且无改动，原四棵任务工作树保留，无临时验证工作树残留。旧入口也可读出四个已完成任务。
 
 Windows 沙箱在启动 PowerShell 时曾报告 `CreateProcessWithLogonW` 错误 32，本轮使用获准的沙箱外进程完成检查。该启动问题仍属于本机执行环境的限制。
+
+### 2026 年 12 月 17 日验签复核
+
+在同一基准和双任务顺序上使用默认验证环境重新运行。四份报告均为 `passed`，候选树均为 `58e5c12a6ad0f973013093166bc83a9f5367b5b4`，`candidate_modified` 和 `source_has_uncommitted_changes` 均为假。
+
+| 检查 | 报告 ID | 结果 |
+| --- | --- | --- |
+| API 合同 | `d6d546159ec8` | 357 条路径 |
+| 后端回归 | `c38008a40cb1` | 12 项通过 |
+| 前端测试 | `961682d18822` | 102 项通过 |
+| 类型检查、构建和包体积 | `414ac3025089` | 通过 |
+
+导出后，先比对同批次链头，再使用一次性测试密钥对账本签名。四份报告在 Git 仓库外均通过 OpenSSH 验签和封印核对。证据留在本地 `experiments/results/20261217-170539-sealed/`。本次复用了已有任务，未启动付费模型、代替维护者决定或合并代码。验签覆盖工具链，生产密钥托管和真实模型中断没有在本次试用中验证。

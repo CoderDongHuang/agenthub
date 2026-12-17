@@ -28,9 +28,9 @@ $b = python fencelet.py --repo $repo run --task "让搜索页面按新分页接�
 python fencelet.py --repo $repo status
 ```
 
-若能预先分配互不重叠的文件，可为任务声明精确文件路径。重复占用会原子拒绝，声明保留到任务清理。省略声明表示未分配范围。声明不能阻止 Codex 运行时写入其他文件，事后发现越界会阻止候选接受。
+用 `--claim backend/api.py` 申领精确文件，可重复指定。占用冲突会阻止创建，清理时释放。启用 `claims_required` 后，创建、启动、恢复和验收都要求声明。Fencelet 把路径写入任务提示，运行期间约每秒检查 Git 可见的改动，结束时再查一次。发现越界会请求中断、标记失败并保留现场，纠正后才能恢复。忽略文件、两次检查间撤销的写入及仓库外操作可能不可见。
 
-Use `--claim backend/api.py` to reserve an exact file before dispatch. Claims are atomic and remain until cleanup. They do not enforce filesystem writes. Out-of-scope changes are detected after the task and cannot be accepted.
+Reserve exact files with repeated `--claim` flags. Claims remain until cleanup. Fencelet checks Git-visible changes about once a second and at completion. A violation requests interruption and blocks acceptance. This cannot prevent writes or detect every transient, ignored or external change.
 
 `run` 返回任务 ID 后在后台运行，默认从 `HEAD` 开始。未提交的源目录修改不进入基准。可指定 `--base`、`--timeout`（秒）或 `--codex`（可执行文件路径）。查看 `pending_approvals` 并处理请求。等任务停止后再审查。
 
@@ -55,6 +55,7 @@ Two tasks can change different files and still break an API call. A clean Git me
 | `conflict` | 1 | Git 合并冲突，验证未运行 / Git conflict, validation skipped |
 | `passed` | 0 | 指定命令成功 / The requested command passed |
 | `out_of_scope` | 1 | 改动超出已声明文件，未运行验证 / A changed file is outside its claim |
+| `policy_violation` | 1 | 缺少声明、用量缺失或达到阈值，详见 `policy_violations` / Missing claims or invalid usage |
 | `failed` | 1 | 指定命令失败，查看 `validation.output` / Check failed, inspect its output |
 | `timed_out` | 1 | 验证超时 / Validation timed out |
 
@@ -64,7 +65,7 @@ Compare `candidate_tree` across runs to confirm the same Git content was tested.
 
 `check` 将报告保存在本地并返回 `review_id`。只有任务均已完成、基准与快照未变化、没有超范围改动且指定验证通过，才可记录接受决定。接受代表人工认可这份候选，不会自动合并。
 
-Each check stores a local report and returns a `review_id`. A decision requires completed tasks, an unchanged target and task snapshots, no out-of-scope changes, and a passing validation command. Acceptance records human approval. It does not merge the candidate.
+Each check stores a local report and returns a `review_id`. Acceptance requires a valid seal, completed tasks, an unchanged policy, target and task snapshots, a clean source checkout, no scope violation and a passing validation command. It records approval without merging.
 
 ```powershell
 $reviewId = Read-Host "Review ID returned by check"
@@ -74,13 +75,13 @@ python fencelet.py --repo $repo review export $reviewId --output review.json
 python fencelet.py --repo $repo review verify --input review.json
 ```
 
-可用 `--test-cwd backend` 指定候选内的工作目录，用 `--test-timeout 600` 设置秒数。把所有选项放在 `--test` 前，每次运行一个命令。默认验证进程使用脱敏环境，会移除常见密钥变量并在报告中记录脱敏模式。若仓库根目录存在 `fencelet.policy.json`，它会固定验证命令、工作目录、超时、环境模式和是否必须声明路径，命令不匹配会拒绝审查。可复制 `fencelet.policy.example.json` 后按项目修改，再重命名为 `fencelet.policy.json`。
+可用 `--test-cwd backend` 指定工作目录，用 `--test-timeout 600` 设置秒数。选项放在 `--test` 前，每次执行一条可信命令。默认仅传递运行工具所需的一组路径、系统、临时目录、区域和 CI 变量，关闭标准输入。验证进程仍可读取当前用户可访问的文件，访问网络和共享依赖。
 
-Use `--test-cwd backend` to select a directory inside the candidate and `--test-timeout 600` to set seconds. Put all options before `--test`. Validation commands run with a sanitized environment by default. Common secret variables are removed and the report records the environment mode. If the repository contains `fencelet.policy.json`, it pins the command, working directory, timeout, environment mode and whether claims are required. A mismatched command is rejected. `fencelet.policy.example.json` is a starting point.
+Put options before `--test`. Validation uses an environment allowlist by default and closes stdin. Run only trusted code. The validation process can still read local files and use the network or shared dependencies.
 
-验证命令不得修改候选工作树。若测试写入跟踪或未跟踪文件，报告会标记 `candidate_modified` 并判定失败。该检查不覆盖被忽略文件、外部网络、副作用或共享依赖源目录。
+验证结束时若 HEAD 变化、存在已跟踪改动或新增未忽略文件，报告会标记 `candidate_modified` 并判定失败。检查只比较最终状态。
 
-Validation commands must leave the candidate checkout unchanged. Writes to tracked or untracked files set `candidate_modified` and fail the validation. Ignored files, external network effects and writes through shared dependency directories are outside this check.
+Changes to HEAD or Git-visible files remaining at exit fail the check, even after a successful commit. Ignored files and reverted writes may go undetected.
 
 ## 审批、停止与恢复 / Task controls
 
@@ -127,7 +128,7 @@ Sharing is opt-in. Installation, deletion and cache writes can affect all tasks 
 python experiments/verify_state.py
 ```
 
-离线回归使用临时 Git 仓库和协议夹具，无需模型。真实端到端测试 `python experiments/verify_cli.py` 会启动两个 Codex 任务并模拟中断恢复。其他接口探针及其限制见[能力实测](experiments/能力实测.md)与[原型验证](experiments/原型验证.md)。本地输出在 Git 忽略的 `experiments/results/`。
+离线回归使用临时 Git 仓库和协议夹具，无需模型。验签用例需要支持 `-Y` 的 OpenSSH `ssh-keygen`。真实端到端测试 `python experiments/verify_cli.py` 会启动两个 Codex 任务并模拟中断恢复。其他接口探针及其限制见[能力实测](experiments/能力实测.md)与[原型验证](experiments/原型验证.md)。本地输出在 Git 忽略的 `experiments/results/`。
 
 The offline suite needs no model. The live CLI experiment uses your configured Codex account and deliberately interrupts a test worker to verify recovery.
 
@@ -137,8 +138,9 @@ The offline suite needs no model. The live CLI experiment uses your configured C
 python fencelet.py --repo $repo audit verify
 python fencelet.py --repo $repo audit export --output audit.jsonl
 python fencelet.py --repo $repo audit verify --input audit.jsonl
-python fencelet.py --repo $repo audit verify --input audit.jsonl --anchor <separately-saved-head-hash>
-python fencelet.py --repo $repo review verify --input review.json --audit audit.jsonl
+$head = Read-Host "Trusted head saved separately"
+python fencelet.py audit verify --input audit.jsonl --anchor $head
+python fencelet.py review verify --input review.json --audit audit.jsonl --anchor $head
 ```
 
 账本记录任务状态、范围占用和人工决定，不写入任务原文或审批命令正文。SQLite 触发器阻止常规更新和删除，哈希链可发现事件修改与中间缺项。导出首行包含链头。检测尾部截断时，需把链头另存到独立可信位置并通过 `--anchor` 校验。若同一操作者能重写整个账本和链头，就能重新构造哈希链。
@@ -149,13 +151,33 @@ The ledger hashes events in append order. Save the export head separately to det
 
 Review exports redact common credential fields, bearer values and local user paths. The digest detects edits while unchanged, but redaction cannot identify every secret. Inspect filenames and validation output before sharing. Raw task and Codex event logs remain local.
 
+### 独立验签 / Independent verification
+
+单独校验新版报告只能发现摘要不一致。加上同一时点或决定后的账本，可核对报告封印及人工决定。决定变更后应重新导出报告。旧版报告需附账本。两种文件校验都可在 Git 仓库外执行。
+
+在独立可信环境核对账本后，用受保护的签名密钥签署原始文件。验证端自行维护 `allowed_signers`，每行包含身份和受信任的 SSH 公钥。不要采用待验文件随附的信任名单。示例中的签名人与文件路径按团队配置替换。
+
+```powershell
+# On the trusted signing host
+ssh-keygen -Y sign -f $signingKey -n fencelet-audit audit.jsonl
+# On the verifier
+python fencelet.py review verify --input review.json --audit audit.jsonl --signature audit.jsonl.sig --allowed-signers $trustedSigners --signer reviewer
+```
+
+Checksum verification alone does not authenticate the report. Use the ledger to verify the decision and the sealed report. Verify the exact signed ledger bytes with OpenSSH and an independently maintained signer list. A signature attests to a specific export. Keep the latest trusted head separately to detect replay of older signed exports. Both `audit verify` and `review verify` support the same signature options.
+
 ## 策略与能力检查 / Policy and capability checks
 
 ```powershell
-Copy-Item fencelet.policy.example.json fencelet.policy.json
+Copy-Item fencelet.policy.example.json (Join-Path $repo fencelet.policy.json) -Confirm
 python fencelet.py --repo $repo policy show
+# Review and commit the policy, then use the digest from that review
+$digest = Read-Host "Reviewed SHA-256"
+python fencelet.py --repo $repo check $a.id $b.id --policy-sha256 $digest
 ```
 
-策略文件应提交到目标项目并通过代码审查。它固定一条可重复的组合验证命令。`claims_required` 只要求任务在派发时声明至少一个精确路径，仍不会限制 Agent 运行时写入。当前适配器没有操作系统级文件、网络或凭证沙箱，也没有调用前费用熔断。
+请在目标仓库根目录审阅并提交策略。普通 `check` 只做预演。传入已审阅文件的 SHA-256 可执行其中固定的验证命令。也可在默认环境下显式传入完全匹配的 `--test` 命令。启用 `inherited` 必须提供策略摘要，它允许验证进程读取全部父进程环境。命令、目录、超时不匹配、未知字段或重复字段均会被拒绝。验收时重新核对策略摘要。
 
-Commit the policy file with the project and review it like code. It pins one reproducible combined validation command. `claims_required` requires each reviewed task to declare at least one exact path, but it does not restrict Agent writes at runtime. The current adapter still lacks operating-system file, network or credential sandboxing and pre-call cost reservations.
+可选顶层字段 `"stop_at_reported_tokens": 50000` 表示单任务收到的会话累计用量达到示例阈值时请求中断。已达到阈值、完成时缺少用量或用量无效会阻止通过。它依赖适配器回报，可能超限，不能换算成调用前金额限制。未提供该字段时不设阈值。
+
+Review and commit the project policy. A bare check only rehearses the merge. Run the pinned command with a trusted file digest, or explicitly supply the matching command in sanitized mode. Inherited environments require the digest. The optional `stop_at_reported_tokens` threshold uses reported session totals and can overshoot. It cannot reserve funds before a model call.
